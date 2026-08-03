@@ -2,7 +2,7 @@ import type { Context, Hono } from "@emulators/core";
 import type { ServicePlugin, Store, WebhookDispatcher, TokenMap, AppEnv, RouteContext } from "@emulators/core";
 import { getSlackStore } from "./store.js";
 import { generateSlackId } from "./helpers.js";
-import type { SlackOAuthApp, SlackPresence, SlackTokenType, SlackUserProfile } from "./entities.js";
+import type { SlackJsonObject, SlackOAuthApp, SlackPresence, SlackTokenType, SlackUserProfile } from "./entities.js";
 import { authRoutes } from "./routes/auth.js";
 import { chatRoutes } from "./routes/chat.js";
 import { conversationsRoutes } from "./routes/conversations.js";
@@ -72,6 +72,32 @@ export interface SlackSeedConfig {
   incoming_webhooks?: Array<{
     channel: string;
     label?: string;
+  }>;
+  /**
+   * Seeded message history. Without this, a workspace can only be seeded with
+   * empty channels — every message has to be posted at runtime, which makes a
+   * populated workspace impossible to express declaratively.
+   *
+   * `channel` and `user` accept either a seeded name or a raw Slack id.
+   * Threading is supported via `thread_ts`: parent `reply_count`/`reply_users`
+   * are recomputed after seeding, so a seeded thread is indistinguishable from
+   * one built through `chat.postMessage`.
+   *
+   * `ts` is optional but recommended — omitting it yields a deterministic
+   * synthetic timestamp derived from seed order rather than wall-clock time, so
+   * a seeded workspace is byte-reproducible across runs.
+   */
+  messages?: Array<{
+    channel: string;
+    user?: string;
+    text?: string;
+    ts?: string;
+    thread_ts?: string;
+    subtype?: string;
+    blocks?: SlackJsonObject[];
+    attachments?: SlackJsonObject[];
+    metadata?: SlackJsonObject;
+    reactions?: Array<{ name: string; users?: string[]; count?: number }>;
   }>;
   strict_scopes?: boolean;
   signing_secret?: string;
@@ -191,6 +217,93 @@ function seedDefaults(store: Store, _baseUrl: string): void {
     label: "Default Webhook",
     url: `/services/${teamId}/B000000001/X000000001`,
   });
+}
+
+/**
+ * Base epoch for synthetic seeded timestamps. Fixed and safely in the past, so
+ * seeded history is deterministic and always sorts before anything
+ * `generateTs()` produces at runtime (which uses the current clock).
+ */
+const SEED_TS_BASE = 1_700_000_000;
+
+type SlackSeedMessage = NonNullable<SlackSeedConfig["messages"]>[number];
+
+/**
+ * Seed message history into already-seeded channels.
+ *
+ * Resolves `channel`/`user` by seeded name or raw id, then recomputes thread
+ * parents' `reply_count`/`reply_users` so seeded threads match runtime-created
+ * ones. Unresolvable references throw rather than being skipped: at world scale
+ * a silently-dropped message is far more expensive to debug than a failed seed.
+ */
+function seedMessages(ss: ReturnType<typeof getSlackStore>, messages: SlackSeedMessage[]): void {
+  const channelByName = new Map(ss.channels.all().map((ch) => [ch.name, ch.channel_id]));
+  const channelIds = new Set(ss.channels.all().map((ch) => ch.channel_id));
+  const userByName = new Map(ss.users.all().map((u) => [u.name, u.user_id]));
+  const userIds = new Set(ss.users.all().map((u) => u.user_id));
+  const fallbackUser = ss.users.all()[0]?.user_id ?? "U000000001";
+
+  messages.forEach((m, index) => {
+    const channelId = channelIds.has(m.channel) ? m.channel : channelByName.get(m.channel);
+    if (!channelId) {
+      throw new Error(
+        `slack seed: message[${index}] references unknown channel "${m.channel}". ` +
+          `Seed the channel first, or use its channel_id.`,
+      );
+    }
+
+    let user = fallbackUser;
+    if (m.user) {
+      const resolved = userIds.has(m.user) ? m.user : userByName.get(m.user);
+      if (!resolved) {
+        throw new Error(
+          `slack seed: message[${index}] references unknown user "${m.user}". ` +
+            `Seed the user first, or use its user_id.`,
+        );
+      }
+      user = resolved;
+    }
+
+    ss.messages.insert({
+      ts: m.ts ?? `${SEED_TS_BASE + index}.000000`,
+      channel_id: channelId,
+      user,
+      text: m.text ?? "",
+      type: "message" as const,
+      ...(m.subtype ? { subtype: m.subtype } : {}),
+      ...(m.thread_ts ? { thread_ts: m.thread_ts } : {}),
+      ...(m.blocks ? { blocks: m.blocks } : {}),
+      ...(m.attachments ? { attachments: m.attachments } : {}),
+      ...(m.metadata ? { metadata: m.metadata } : {}),
+      reply_count: 0,
+      reply_users: [],
+      reactions: (m.reactions ?? []).map((r) => {
+        const users = r.users ?? [];
+        return { name: r.name, users, count: r.count ?? users.length };
+      }),
+    });
+  });
+
+  // Recompute thread parents from the replies actually seeded. Done as a second
+  // pass so a reply may appear before its parent in the config.
+  const all = ss.messages.all();
+  const repliesByParent = new Map<string, string[]>();
+  for (const msg of all) {
+    if (!msg.thread_ts || msg.thread_ts === msg.ts) continue;
+    const key = `${msg.channel_id} ${msg.thread_ts}`;
+    const users = repliesByParent.get(key) ?? [];
+    if (!users.includes(msg.user)) users.push(msg.user);
+    repliesByParent.set(key, users);
+  }
+  for (const [key, replyUsers] of repliesByParent) {
+    const [channelId, threadTs] = key.split(" ");
+    const parent = all.find((msg) => msg.channel_id === channelId && msg.ts === threadTs);
+    if (!parent) continue;
+    const replyCount = all.filter(
+      (msg) => msg.channel_id === channelId && msg.thread_ts === threadTs && msg.ts !== threadTs,
+    ).length;
+    ss.messages.update(parent.id, { reply_count: replyCount, reply_users: replyUsers });
+  }
 }
 
 export function seedFromConfig(store: Store, _baseUrl: string, config: SlackSeedConfig): void {
@@ -349,6 +462,10 @@ export function seedFromConfig(store: Store, _baseUrl: string, config: SlackSeed
         url: `/services/${teamId}/${botId}/${token}`,
       });
     }
+  }
+
+  if (config.messages) {
+    seedMessages(ss, config.messages);
   }
 
   if (config.signing_secret) {

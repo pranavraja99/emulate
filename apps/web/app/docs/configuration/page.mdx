@@ -285,6 +285,25 @@ slack:
     - name: engineering
       topic: Engineering discussions
       is_private: true
+  messages:
+    # `channel` and `user` accept a seeded name or a raw Slack id.
+    - channel: engineering
+      user: developer
+      text: SSO integration is blocking the BigCo deal
+      ts: "1710000000.000001"
+    # Reply into a thread — the parent's reply_count/reply_users are recomputed,
+    # so a seeded thread matches one built via chat.postMessage.
+    - channel: engineering
+      user: developer
+      text: I can pick it up this sprint
+      thread_ts: "1710000000.000001"
+    # `ts` is optional; omitting it yields a deterministic timestamp derived from
+    # seed order rather than wall-clock time.
+    - channel: general
+      text: shipped the dashboard redesign
+      reactions:
+        - name: rocket
+          users: [U000000002]
   bots:
     - name: my-bot
   oauth_apps:

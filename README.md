@@ -340,6 +340,15 @@ slack:
       topic: General discussion
     - name: random
       topic: Random stuff
+  messages:
+    - channel: general
+      user: developer
+      text: SSO integration is blocking the BigCo deal
+      ts: "1710000000.000001"
+    - channel: general
+      user: developer
+      text: I can pick it up this sprint
+      thread_ts: "1710000000.000001"
   bots:
     - name: my-bot
   oauth_apps:
