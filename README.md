@@ -283,6 +283,21 @@ google:
       subject: Welcome to the Gmail emulator
       body_text: You can now test Gmail, Calendar, and Drive flows locally.
       label_ids: [INBOX, UNREAD, CATEGORY_UPDATES]
+    - id: msg_access_review
+      user_email: testuser@example.com
+      from: compliance@example.com
+      to: testuser@example.com
+      subject: Q2 access review
+      body_text: The current access matrix is attached.
+      label_ids: [INBOX]
+      attachments:
+        # `content` is inline text, encoded for you. Use `data` for a
+        # pre-encoded base64 payload instead.
+        - filename: access.csv
+          mime_type: text/csv
+          content: |
+            user,role,approved
+            dana,engineer,no
   calendars:
     - id: primary
       user_email: testuser@example.com
