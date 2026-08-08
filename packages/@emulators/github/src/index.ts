@@ -4,7 +4,15 @@ import type { ServicePlugin, Store, WebhookDispatcher, TokenMap, AppEnv, RouteCo
 import { getGitHubStore } from "./store.js";
 import type { GitHubStore } from "./store.js";
 import type { GitHubAppInstallation } from "./entities.js";
-import { generateNodeId, generateSha, getNextIssueNumber } from "./helpers.js";
+import {
+  adjustRepoOpenIssues,
+  generateNodeId,
+  generateSha,
+  getNextIssueNumber,
+  getOrCreateLabel,
+  insertIssueEvent,
+  insertIssueRow,
+} from "./helpers.js";
 import { usersRoutes } from "./routes/users.js";
 import { reposRoutes } from "./routes/repos.js";
 import { issuesRoutes } from "./routes/issues.js";
@@ -663,6 +671,12 @@ function seedTeams(gh: GitHubStore, teams: GitHubSeedTeam[]): void {
         .replace(/^-+|-+$/g, "") ||
         "team");
     const existing = gh.teams.all().find((x) => x.org_id === org.id && x.slug === slug);
+    if (existing && existing.name !== name) {
+      throw new Error(
+        `github seed: teams[${index}] (${t.name}) collides on slug "${slug}" with team ` +
+          `"${existing.name}" in org "${t.org}" — give one of them an explicit \`slug\`.`,
+      );
+    }
     const row =
       existing ??
       gh.teams.insert({
@@ -745,20 +759,7 @@ function seedIssues(gh: GitHubStore, issues: GitHubSeedIssue[]): void {
 
     // Labels are created on the repo when absent, matching how the REST route
     // treats label names it hasn't seen.
-    const labelIds = (iss.labels ?? []).map((name) => {
-      const existing = gh.labels.findBy("repo_id", repo.id).find((l) => l.name === name);
-      if (existing) return existing.id;
-      const label = gh.labels.insert({
-        node_id: "",
-        repo_id: repo.id,
-        name,
-        description: null,
-        color: "ededed",
-        default: false,
-      });
-      gh.labels.update(label.id, { node_id: generateNodeId("Label", label.id) });
-      return label.id;
-    });
+    const labelIds = (iss.labels ?? []).map((name) => getOrCreateLabel(gh, repo, name).id);
 
     const state = iss.state ?? "open";
     const closed = state === "closed";
@@ -766,8 +767,7 @@ function seedIssues(gh: GitHubStore, issues: GitHubSeedIssue[]): void {
     if (!title) {
       throw new Error(`github seed: ${context} has an empty title — the REST route rejects it too.`);
     }
-    const row = gh.issues.insert({
-      node_id: "",
+    const row = insertIssueRow(gh, {
       number: getNextIssueNumber(gh, repo.id),
       repo_id: repo.id,
       title,
@@ -788,49 +788,16 @@ function seedIssues(gh: GitHubStore, issues: GitHubSeedIssue[]): void {
       closed_by_id: closed ? author.id : null,
       is_pull_request: false,
     });
-    gh.issues.update(row.id, { node_id: generateNodeId("Issue", row.id) });
 
     // Mirror what the REST route maintains alongside the row, so a seeded issue
-    // is indistinguishable from a filed one: the repo's open count and an
-    // `opened` timeline event.
+    // is indistinguishable from a filed one: the repo's open count and the
+    // `opened` (plus `closed` for closed issues) timeline events.
     if (!closed) {
-      const current = gh.repos.get(repo.id);
-      if (current) {
-        gh.repos.update(repo.id, { open_issues_count: current.open_issues_count + 1 });
-      }
+      adjustRepoOpenIssues(gh, repo.id, 1);
     }
-    const event = gh.issueEvents.insert({
-      node_id: "",
-      repo_id: repo.id,
-      issue_number: row.number,
-      event: "opened",
-      actor_id: author.id,
-      commit_id: null,
-      commit_url: null,
-      label_name: null,
-      assignee_id: null,
-      milestone_title: null,
-      rename: null,
-    });
-    gh.issueEvents.update(event.id, { node_id: generateNodeId("IssueEvent", event.id) });
-
-    // Mirror what the close route does, so a seeded closed issue has the same
-    // timeline as one filed and then closed through the API.
+    insertIssueEvent(gh, repo, row.number, "opened", author.id);
     if (closed) {
-      const closedEvent = gh.issueEvents.insert({
-        node_id: "",
-        repo_id: repo.id,
-        issue_number: row.number,
-        event: "closed",
-        actor_id: author.id,
-        commit_id: null,
-        commit_url: null,
-        label_name: null,
-        assignee_id: null,
-        milestone_title: null,
-        rename: null,
-      });
-      gh.issueEvents.update(closedEvent.id, { node_id: generateNodeId("IssueEvent", closedEvent.id) });
+      insertIssueEvent(gh, repo, row.number, "closed", author.id);
     }
   });
 }

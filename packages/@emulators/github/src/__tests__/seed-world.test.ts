@@ -97,6 +97,17 @@ describe("GitHub seed — org membership via teams", () => {
     expect(team.repos_count).toBe(1);
   });
 
+  it("throws when two teams would collide on the same slug", () => {
+    expect(() =>
+      seedWorld({
+        teams: [
+          { org: "acme", name: "Engineering", members: ["bob"] },
+          { org: "acme", name: "engineering", members: ["alice"] },
+        ],
+      }),
+    ).toThrow(/collides on slug "engineering"/);
+  });
+
   it("throws on unknown org, user or repo rather than silently skipping", () => {
     expect(() => seedWorld({ teams: [{ org: "nope", name: "T" }] })).toThrow(/unknown org "nope"/);
     expect(() => seedWorld({ teams: [{ org: "acme", name: "T", members: ["nobody-xyz"] }] })).toThrow(
@@ -136,7 +147,8 @@ describe("GitHub seed — collaborators", () => {
     });
     const res = await app.request("/repos/acme/rovr-platform/collaborators/carol/permission", { headers: auth });
     expect(res.status).toBe(200);
-    expect(((await res.json()) as { permission: string }).permission).toBe("maintain");
+    const permissionBody = (await res.json()) as { permission: string }; // GET .../permission API contract
+    expect(permissionBody.permission).toBe("maintain");
   });
 
   it("re-seeding a collaborator reconciles a changed permission", async () => {
@@ -148,7 +160,17 @@ describe("GitHub seed — collaborators", () => {
     });
     const res = await app.request("/repos/acme/rovr-platform/collaborators/carol/permission", { headers: auth });
     expect(res.status).toBe(200);
-    expect(((await res.json()) as { permission: string }).permission).toBe("pull");
+    const permissionBody = (await res.json()) as { permission: string }; // GET .../permission API contract
+    expect(permissionBody.permission).toBe("pull");
+  });
+
+  it("throws on an unknown repo or user rather than dropping the grant", () => {
+    expect(() => seedWorld({ collaborators: [{ owner: "acme", repo: "nope", login: "carol" }] })).toThrow(
+      /unknown repo "acme\/nope"/,
+    );
+    expect(() => seedWorld({ collaborators: [{ owner: "acme", repo: "rovr-platform", login: "nobody-xyz" }] })).toThrow(
+      /unknown user "nobody-xyz"/,
+    );
   });
 });
 
@@ -206,7 +228,8 @@ describe("GitHub seed — issue backlog", () => {
       body: JSON.stringify({ title: "third" }),
     });
     expect(created.status).toBe(201);
-    expect(((await created.json()) as { number: number }).number).toBe(3);
+    const createdBody = (await created.json()) as { number: number }; // POST /issues API contract
+    expect(createdBody.number).toBe(3);
   });
 
   it("maintains open_issues_count and the opened timeline event, like a filed issue", async () => {

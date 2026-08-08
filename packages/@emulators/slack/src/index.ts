@@ -1,7 +1,7 @@
 import type { Context, Hono } from "@emulators/core";
 import type { ServicePlugin, Store, WebhookDispatcher, TokenMap, AppEnv, RouteContext } from "@emulators/core";
 import { getSlackStore, type SlackStore } from "./store.js";
-import { generateSlackId } from "./helpers.js";
+import { generateSlackId, insertSlackMessage } from "./helpers.js";
 import type { SlackJsonObject, SlackOAuthApp, SlackPresence, SlackTokenType, SlackUserProfile } from "./entities.js";
 import { authRoutes } from "./routes/auth.js";
 import { chatRoutes } from "./routes/chat.js";
@@ -306,19 +306,16 @@ function seedMessages(ss: SlackStore, messages: SlackSeedMessage[]): void {
       return { name: r.name, users, count: r.count ?? users.length };
     });
 
-    ss.messages.insert({
+    insertSlackMessage(ss, {
       ts,
       channel_id: channelId,
       user,
       text: m.text ?? "",
-      type: "message" as const,
-      ...(m.subtype ? { subtype: m.subtype } : {}),
       ...(m.thread_ts ? { thread_ts: m.thread_ts } : {}),
+      ...(m.subtype ? { subtype: m.subtype } : {}),
       ...(m.blocks ? { blocks: m.blocks } : {}),
       ...(m.attachments ? { attachments: m.attachments } : {}),
       ...(m.metadata ? { metadata: m.metadata } : {}),
-      reply_count: 0,
-      reply_users: [],
       reactions,
     });
   });
@@ -474,12 +471,11 @@ export function seedFromConfig(store: Store, _baseUrl: string, config: SlackSeed
   }
 
   if (config.tokens) {
-    for (const token of config.tokens) {
+    config.tokens.forEach((token, index) => {
       const value = token.token.trim();
-      if (!value || ss.tokens.findOneBy("token", value)) continue;
+      if (!value || ss.tokens.findOneBy("token", value)) return;
 
-      const userId =
-        resolveSeedTokenUserId(ss, token.user_id ?? token.user) ?? ss.users.all()[0]?.user_id ?? "U000000001";
+      const userId = resolveSeedTokenUserId(ss, token.user_id ?? token.user, `tokens[${index}]`);
       ss.tokens.insert({
         token: value,
         token_type: token.type ?? "test",
@@ -492,7 +488,7 @@ export function seedFromConfig(store: Store, _baseUrl: string, config: SlackSeed
         bot_user_id: token.bot_user_id,
         authed_user_id: token.authed_user_id,
       });
-    }
+    });
   }
 
   if (config.incoming_webhooks) {
@@ -682,9 +678,30 @@ function seedOAuthInstallation(
   }
 }
 
-function resolveSeedTokenUserId(ss: ReturnType<typeof getSlackStore>, userRef: string | undefined): string | undefined {
-  if (!userRef) return undefined;
-  return ss.users.findOneBy("user_id", userRef)?.user_id ?? ss.users.findOneBy("name", userRef)?.user_id ?? userRef;
+/**
+ * Resolve a token's user by raw id or seeded name, mirroring the messages path:
+ * a dangling reference is an authoring error and throws, and an omitted
+ * reference falls back to the first real seeded user (never the built-in admin
+ * placeholder).
+ */
+function resolveSeedTokenUserId(ss: SlackStore, userRef: string | undefined, context: string): string {
+  if (userRef) {
+    const resolved = ss.users.findOneBy("user_id", userRef)?.user_id ?? ss.users.findOneBy("name", userRef)?.user_id;
+    if (!resolved) {
+      throw new Error(
+        `slack seed: ${context} references unknown user "${userRef}". ` + `Seed the user first, or use its user_id.`,
+      );
+    }
+    return resolved;
+  }
+  const fallback = ss.users.all().find((u) => u.user_id !== "U000000001")?.user_id;
+  if (!fallback) {
+    throw new Error(
+      `slack seed: ${context} has no \`user\` and no users are seeded; ` +
+        `seed a user first or set \`user\` explicitly.`,
+    );
+  }
+  return fallback;
 }
 
 function slugifySlackBotName(value: string): string {

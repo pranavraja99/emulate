@@ -5055,6 +5055,73 @@ describe("Slack plugin - seedFromConfig message history", () => {
     ).toThrow(/no seeded message carries that ts/);
   });
 
+  it("serves seeded history through conversations.history and conversations.replies", async () => {
+    const { app, store } = createTestApp();
+    seedFromConfig(store, base, {
+      users: [{ name: "alice" }, { name: "bob" }],
+      channels: [{ name: "engineering" }],
+      messages: [
+        { channel: "engineering", user: "alice", text: "parent", ts: "1710000000.000001" },
+        {
+          channel: "engineering",
+          user: "bob",
+          text: "threaded reply",
+          thread_ts: "1710000000.000001",
+          ts: "1710000000.000002",
+        },
+        { channel: "engineering", user: "bob", text: "later standalone", ts: "1710000000.000003" },
+      ],
+    });
+    const ch = getSlackStore(store).channels.findOneBy("name", "engineering")!;
+
+    const historyRes = await app.request(`${base}/api/conversations.history`, {
+      method: "POST",
+      headers: authHeaders(),
+      body: JSON.stringify({ channel: ch.channel_id }),
+    });
+    const history = (await historyRes.json()) as { messages: Array<{ ts: string; reply_count: number }> };
+    // Newest-first, with the threaded reply excluded from top-level history —
+    // exactly the runtime semantics.
+    expect(history.messages.map((m) => m.ts)).toEqual(["1710000000.000003", "1710000000.000001"]);
+    expect(history.messages[1].reply_count).toBe(1);
+
+    const repliesRes = await app.request(`${base}/api/conversations.replies`, {
+      method: "POST",
+      headers: authHeaders(),
+      body: JSON.stringify({ channel: ch.channel_id, ts: "1710000000.000001" }),
+    });
+    const replies = (await repliesRes.json()) as { messages: Array<{ ts: string }> };
+    expect(replies.messages.map((m) => m.ts)).toEqual(["1710000000.000001", "1710000000.000002"]);
+  });
+
+  it("throws on a token referencing an unknown user rather than minting a phantom", () => {
+    const store = new Store();
+    const webhooks = new WebhookDispatcher();
+    const app = new Hono();
+    slackPlugin.register!(app as any, store, webhooks, base);
+    slackPlugin.seed?.(store, base);
+    expect(() =>
+      seedFromConfig(store, base, {
+        tokens: [{ token: "xoxb-bad-token", user: "nobody-xyz" }],
+      }),
+    ).toThrow(/tokens\[0\] references unknown user "nobody-xyz"/);
+  });
+
+  it("defaults a token without a user to the first seeded user", () => {
+    const store = new Store();
+    const webhooks = new WebhookDispatcher();
+    const app = new Hono();
+    slackPlugin.register!(app as any, store, webhooks, base);
+    slackPlugin.seed?.(store, base);
+    seedFromConfig(store, base, {
+      users: [{ name: "alice" }],
+      tokens: [{ token: "xoxb-default-user" }],
+    });
+    const ss = getSlackStore(store);
+    const alice = ss.users.findOneBy("name", "alice")!;
+    expect(ss.tokens.findOneBy("token", "xoxb-default-user")!.user_id).toBe(alice.user_id);
+  });
+
   it("throws on an unknown channel rather than silently dropping the message", () => {
     expect(() => seedWorkspace([{ channel: "nope", text: "lost" }])).toThrow(/unknown channel "nope"/);
   });

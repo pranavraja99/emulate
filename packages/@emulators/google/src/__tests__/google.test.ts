@@ -2686,6 +2686,38 @@ describe("Google seed: message attachments", () => {
     expect(Buffer.from(stored.data, "base64url").toString("utf8")).toBe("payload-bytes");
   });
 
+  it("passes through explicit size, disposition, content_id and transfer_encoding", () => {
+    const { store } = seedWith([
+      {
+        id: "msg_explicit",
+        user_email: "testuser@example.com",
+        subject: "Explicit",
+        attachments: [
+          {
+            filename: "logo.png",
+            mime_type: "image/png",
+            content: "png-bytes",
+            size: 42,
+            disposition: "inline",
+            content_id: "logo@example.com",
+            transfer_encoding: "7bit",
+          },
+        ],
+      },
+    ]);
+
+    const [stored] = storedAttachments(store, "msg_explicit");
+    expect(stored).toMatchObject({
+      filename: "logo.png",
+      mime_type: "image/png",
+      size: 42,
+      disposition: "inline",
+      content_id: "logo@example.com",
+      transfer_encoding: "7bit",
+    });
+    expect(Buffer.from(stored.data, "base64url").toString("utf8")).toBe("png-bytes");
+  });
+
   it("stores a seeded attachment identically to one parsed from raw MIME", async () => {
     const { app, store } = seedWith([
       {
