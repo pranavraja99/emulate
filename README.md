@@ -189,6 +189,9 @@ github:
     - login: octocat
       name: The Octocat
       email: octocat@github.com
+    - login: developer
+      name: A Developer
+      email: developer@example.com
   orgs:
     - login: my-org
       name: My Organization
@@ -196,6 +199,10 @@ github:
     - owner: octocat
       name: hello-world
       language: JavaScript
+      auto_init: true
+    - owner: my-org
+      name: org-repo
+      language: TypeScript
       auto_init: true
   workflows:
     - owner: octocat

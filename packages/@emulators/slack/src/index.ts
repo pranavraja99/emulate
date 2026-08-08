@@ -1,6 +1,6 @@
 import type { Context, Hono } from "@emulators/core";
 import type { ServicePlugin, Store, WebhookDispatcher, TokenMap, AppEnv, RouteContext } from "@emulators/core";
-import { getSlackStore } from "./store.js";
+import { getSlackStore, type SlackStore } from "./store.js";
 import { generateSlackId } from "./helpers.js";
 import type { SlackJsonObject, SlackOAuthApp, SlackPresence, SlackTokenType, SlackUserProfile } from "./entities.js";
 import { authRoutes } from "./routes/auth.js";
@@ -78,14 +78,19 @@ export interface SlackSeedConfig {
    * empty channels — every message has to be posted at runtime, which makes a
    * populated workspace impossible to express declaratively.
    *
-   * `channel` and `user` accept either a seeded name or a raw Slack id.
+   * `channel` and `user` accept either a seeded name or a raw Slack id; reaction
+   * `users` resolve the same way. Omitted `user` falls back to the first seeded
+   * user (the built-in admin placeholder is never a plausible author).
+   *
    * Threading is supported via `thread_ts`: parent `reply_count`/`reply_users`
    * are recomputed after seeding, so a seeded thread is indistinguishable from
-   * one built through `chat.postMessage`.
+   * one built through `chat.postMessage`. A reply whose `thread_ts` names a
+   * message that is not seeded is an authoring error and throws.
    *
    * `ts` is optional but recommended — omitting it yields a deterministic
    * synthetic timestamp derived from seed order rather than wall-clock time, so
-   * a seeded workspace is byte-reproducible across runs.
+   * a seeded workspace is byte-reproducible across runs. Seeding is idempotent:
+   * a message whose (channel, ts) already exists is skipped.
    */
   messages?: Array<{
     channel: string;
@@ -236,36 +241,73 @@ type SlackSeedMessage = NonNullable<SlackSeedConfig["messages"]>[number];
  * ones. Unresolvable references throw rather than being skipped: at world scale
  * a silently-dropped message is far more expensive to debug than a failed seed.
  */
-function seedMessages(ss: ReturnType<typeof getSlackStore>, messages: SlackSeedMessage[]): void {
+function seedMessages(ss: SlackStore, messages: SlackSeedMessage[]): void {
   const channelByName = new Map(ss.channels.all().map((ch) => [ch.name, ch.channel_id]));
   const channelIds = new Set(ss.channels.all().map((ch) => ch.channel_id));
   const userByName = new Map(ss.users.all().map((u) => [u.name, u.user_id]));
   const userIds = new Set(ss.users.all().map((u) => u.user_id));
-  const fallbackUser = ss.users.all()[0]?.user_id ?? "U000000001";
+  // First user seeded through config; the built-in admin placeholder
+  // (U000000001, inserted by seedDefaults) is never a plausible author.
+  const fallbackUser = ss.users.all().find((u) => u.user_id !== "U000000001")?.user_id;
+
+  const resolveUser = (ref: string, context: string): string => {
+    const resolved = userIds.has(ref) ? ref : userByName.get(ref);
+    if (!resolved) {
+      throw new Error(
+        `slack seed: ${context} references unknown user "${ref}". ` + `Seed the user first, or use its user_id.`,
+      );
+    }
+    return resolved;
+  };
 
   messages.forEach((m, index) => {
+    const context = `message[${index}]`;
     const channelId = channelIds.has(m.channel) ? m.channel : channelByName.get(m.channel);
     if (!channelId) {
       throw new Error(
-        `slack seed: message[${index}] references unknown channel "${m.channel}". ` +
+        `slack seed: ${context} references unknown channel "${m.channel}". ` +
           `Seed the channel first, or use its channel_id.`,
       );
     }
 
-    let user = fallbackUser;
-    if (m.user) {
-      const resolved = userIds.has(m.user) ? m.user : userByName.get(m.user);
-      if (!resolved) {
-        throw new Error(
-          `slack seed: message[${index}] references unknown user "${m.user}". ` +
-            `Seed the user first, or use its user_id.`,
-        );
-      }
-      user = resolved;
+    const ts = m.ts ?? `${SEED_TS_BASE + index}.000000`;
+    if (!/^\d+\.\d{6}$/.test(ts) || (m.thread_ts && !/^\d+\.\d{6}$/.test(m.thread_ts))) {
+      throw new Error(
+        `slack seed: ${context} has a malformed ts "${m.thread_ts ?? ts}" — expected <epoch>.<6 digits>, e.g. "1710000000.000001".`,
+      );
+    }
+    // Re-seeding is idempotent: a (channel, ts) pair already in the store is
+    // the same message.
+    if (ss.messages.findBy("ts", ts).some((x) => x.channel_id === channelId)) return;
+
+    const user = m.user ? resolveUser(m.user, context) : fallbackUser;
+    if (!user) {
+      throw new Error(
+        `slack seed: ${context} has no \`user\` and no users are seeded; ` +
+          `seed a user first or set \`user\` explicitly.`,
+      );
     }
 
+    if (!m.text && !m.blocks?.length && !m.attachments?.length) {
+      throw new Error(
+        `slack seed: ${context} has no text, blocks, or attachments — ` +
+          `chat.postMessage would reject it with no_text.`,
+      );
+    }
+
+    const reactions = (m.reactions ?? []).map((r, ri) => {
+      const users = (r.users ?? []).map((u) => resolveUser(u, `${context} reaction[${ri}]`));
+      if (users.length === 0 && (r.count ?? 0) < 1) {
+        throw new Error(
+          `slack seed: ${context} reaction "${r.name}" has no users and no count — ` +
+            `set \`users\` or a positive \`count\`.`,
+        );
+      }
+      return { name: r.name, users, count: r.count ?? users.length };
+    });
+
     ss.messages.insert({
-      ts: m.ts ?? `${SEED_TS_BASE + index}.000000`,
+      ts,
       channel_id: channelId,
       user,
       text: m.text ?? "",
@@ -277,32 +319,38 @@ function seedMessages(ss: ReturnType<typeof getSlackStore>, messages: SlackSeedM
       ...(m.metadata ? { metadata: m.metadata } : {}),
       reply_count: 0,
       reply_users: [],
-      reactions: (m.reactions ?? []).map((r) => {
-        const users = r.users ?? [];
-        return { name: r.name, users, count: r.count ?? users.length };
-      }),
+      reactions,
     });
   });
 
   // Recompute thread parents from the replies actually seeded. Done as a second
-  // pass so a reply may appear before its parent in the config.
+  // pass so a reply may appear before its parent in the config. Replies are
+  // keyed by their (channel, thread_ts) so the parent lookup never depends on
+  // concatenating ids.
   const all = ss.messages.all();
-  const repliesByParent = new Map<string, string[]>();
+  const repliesByParent = new Map<string, Map<string, string[]>>();
   for (const msg of all) {
     if (!msg.thread_ts || msg.thread_ts === msg.ts) continue;
-    const key = `${msg.channel_id} ${msg.thread_ts}`;
-    const users = repliesByParent.get(key) ?? [];
+    let byParent = repliesByParent.get(msg.channel_id);
+    if (!byParent) repliesByParent.set(msg.channel_id, (byParent = new Map()));
+    const users = byParent.get(msg.thread_ts) ?? [];
     if (!users.includes(msg.user)) users.push(msg.user);
-    repliesByParent.set(key, users);
+    byParent.set(msg.thread_ts, users);
   }
-  for (const [key, replyUsers] of repliesByParent) {
-    const [channelId, threadTs] = key.split(" ");
-    const parent = all.find((msg) => msg.channel_id === channelId && msg.ts === threadTs);
-    if (!parent) continue;
-    const replyCount = all.filter(
-      (msg) => msg.channel_id === channelId && msg.thread_ts === threadTs && msg.ts !== threadTs,
-    ).length;
-    ss.messages.update(parent.id, { reply_count: replyCount, reply_users: replyUsers });
+  for (const [channelId, byParent] of repliesByParent) {
+    for (const [threadTs, replyUsers] of byParent) {
+      const parent = all.find((msg) => msg.channel_id === channelId && msg.ts === threadTs);
+      if (!parent) {
+        throw new Error(
+          `slack seed: a reply references thread_ts "${threadTs}" in channel "${channelId}" ` +
+            `but no seeded message carries that ts — the thread parent must be seeded too.`,
+        );
+      }
+      const replyCount = all.filter(
+        (msg) => msg.channel_id === channelId && msg.thread_ts === threadTs && msg.ts !== threadTs,
+      ).length;
+      ss.messages.update(parent.id, { reply_count: replyCount, reply_users: replyUsers });
+    }
   }
 }
 

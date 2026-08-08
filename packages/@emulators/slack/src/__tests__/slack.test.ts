@@ -4960,23 +4960,99 @@ describe("Slack plugin - seedFromConfig message history", () => {
     expect(parent.reply_count).toBe(1);
   });
 
-  it("seeds reactions, defaulting count to the number of users", () => {
+  it("seeds reactions, resolving users by name and defaulting count to the number of users", () => {
     const ss = seedWorkspace([
       {
         channel: "engineering",
         text: "ship it",
         reactions: [
-          { name: "rocket", users: ["U1", "U2"] },
+          { name: "rocket", users: ["alice", "bob"] },
           { name: "eyes", count: 5 },
         ],
       },
     ]);
 
+    const alice = ss.users.findOneBy("name", "alice")!;
+    const bob = ss.users.findOneBy("name", "bob")!;
     const msg = ss.messages.all()[0];
     expect(msg.reactions).toEqual([
-      { name: "rocket", users: ["U1", "U2"], count: 2 },
+      { name: "rocket", users: [alice.user_id, bob.user_id], count: 2 },
       { name: "eyes", users: [], count: 5 },
     ]);
+  });
+
+  it("throws on a reaction referencing an unknown user", () => {
+    expect(() =>
+      seedWorkspace([{ channel: "engineering", text: "x", reactions: [{ name: "rocket", users: ["ghost"] }] }]),
+    ).toThrow(/reaction\[0\] references unknown user "ghost"/);
+  });
+
+  it("throws on a reaction with neither users nor count", () => {
+    expect(() => seedWorkspace([{ channel: "engineering", text: "x", reactions: [{ name: "rocket" }] }])).toThrow(
+      /reaction "rocket" has no users and no count/,
+    );
+  });
+
+  it("attributes messages without a user to the first seeded user", () => {
+    const ss = seedWorkspace([{ channel: "engineering", text: "from the fallback" }]);
+    const alice = ss.users.findOneBy("name", "alice")!;
+    expect(ss.messages.all()[0].user).toBe(alice.user_id);
+  });
+
+  it("throws when a message has no user and no users are seeded", () => {
+    const store = new Store();
+    const webhooks = new WebhookDispatcher();
+    const app = new Hono();
+    slackPlugin.register!(app as any, store, webhooks, base);
+    slackPlugin.seed?.(store, base);
+    expect(() =>
+      seedFromConfig(store, base, {
+        channels: [{ name: "engineering" }],
+        messages: [{ channel: "engineering", text: "anonymous" }],
+      }),
+    ).toThrow(/no `user` and no users are seeded/);
+  });
+
+  it("throws on a message with no text, blocks, or attachments", () => {
+    expect(() => seedWorkspace([{ channel: "engineering" }])).toThrow(/has no text, blocks, or attachments/);
+  });
+
+  it("throws on a malformed ts", () => {
+    expect(() => seedWorkspace([{ channel: "engineering", text: "bad time", ts: "yesterday" }])).toThrow(
+      /malformed ts/,
+    );
+  });
+
+  it("is idempotent across re-seeds", () => {
+    const store = new Store();
+    const webhooks = new WebhookDispatcher();
+    const app = new Hono();
+    slackPlugin.register!(app as any, store, webhooks, base);
+    slackPlugin.seed?.(store, base);
+    const config = {
+      users: [{ name: "alice" }],
+      channels: [{ name: "engineering" }],
+      messages: [{ channel: "engineering", user: "alice", text: "once" }],
+    };
+    seedFromConfig(store, base, config);
+    seedFromConfig(store, base, config);
+
+    const ss = getSlackStore(store);
+    expect(ss.messages.all()).toHaveLength(1);
+  });
+
+  it("throws when a thread reply's parent is not seeded", () => {
+    expect(() =>
+      seedWorkspace([
+        {
+          channel: "engineering",
+          user: "bob",
+          text: "orphaned reply",
+          thread_ts: "1710000000.000099",
+          ts: "1710000000.000100",
+        },
+      ]),
+    ).toThrow(/no seeded message carries that ts/);
   });
 
   it("throws on an unknown channel rather than silently dropping the message", () => {

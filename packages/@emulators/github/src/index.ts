@@ -3,16 +3,7 @@ import type { Hono } from "@emulators/core";
 import type { ServicePlugin, Store, WebhookDispatcher, TokenMap, AppEnv, RouteContext } from "@emulators/core";
 import { getGitHubStore } from "./store.js";
 import type { GitHubStore } from "./store.js";
-import type {
-  GitHubAppInstallation,
-  GitHubCollaborator,
-  GitHubIssue,
-  GitHubIssueEvent,
-  GitHubLabel,
-  GitHubTeam,
-  GitHubTeamMember,
-  GitHubTeamRepo,
-} from "./entities.js";
+import type { GitHubAppInstallation } from "./entities.js";
 import { generateNodeId, generateSha, getNextIssueNumber } from "./helpers.js";
 import { usersRoutes } from "./routes/users.js";
 import { reposRoutes } from "./routes/repos.js";
@@ -185,7 +176,8 @@ export interface GitHubSeedConfig {
     body?: string;
     /**
      * Author login. Defaults to the first seeded real user — deliberately not
-     * the repo owner, since an org-owned repo's owner is an org, not a user.
+     * the repo owner, since an org-owned repo's owner is an org, not a user,
+     * and never the built-in `ghost`/`admin` placeholder accounts.
      */
     user?: string;
     state?: "open" | "closed";
@@ -194,8 +186,20 @@ export interface GitHubSeedConfig {
     /** Label names; created on the repo if absent. */
     labels?: string[];
     locked?: boolean;
+    /**
+     * Issues are append-only across re-seeds: numbers come from the shared
+     * allocator, so re-running a config with new issues adds them without
+     * disturbing existing ones.
+     */
   }>;
 }
+
+/**
+ * Fixed instant for synthetic seeded state (same instant Slack seeding uses as
+ * its epoch base). Deterministic across runs and safely in the past, so seeded
+ * rows never collide with or sort after runtime-created ones.
+ */
+const SEED_CLOSED_AT = "2023-11-14T22:13:20.000Z";
 
 function seedDefaults(store: Store, baseUrl: string): void {
   const gh = getGitHubStore(store);
@@ -650,18 +654,20 @@ function seedTeams(gh: GitHubStore, teams: GitHubSeedTeam[]): void {
     if (!org) {
       throw new Error(`github seed: teams[${index}] references unknown org "${t.org}". Seed the org first.`);
     }
+    const name = t.name.trim();
     const slug =
       t.slug ??
-      t.name
+      (name
         .toLowerCase()
         .replace(/[^a-z0-9]+/g, "-")
-        .replace(/^-|-$/g, "");
+        .replace(/^-+|-+$/g, "") ||
+        "team");
     const existing = gh.teams.all().find((x) => x.org_id === org.id && x.slug === slug);
     const row =
       existing ??
       gh.teams.insert({
         node_id: "",
-        name: t.name,
+        name,
         slug,
         description: t.description ?? null,
         privacy: t.privacy ?? "closed",
@@ -670,7 +676,7 @@ function seedTeams(gh: GitHubStore, teams: GitHubSeedTeam[]): void {
         parent_id: null,
         members_count: 0,
         repos_count: 0,
-      } as Omit<GitHubTeam, "id" | "created_at" | "updated_at">);
+      });
     if (!existing) {
       gh.teams.update(row.id, { node_id: generateNodeId("Team", row.id) });
     }
@@ -681,10 +687,7 @@ function seedTeams(gh: GitHubStore, teams: GitHubSeedTeam[]): void {
       const user = requireUser(gh, login, `teams[${index}] (${t.name})`);
       const already = gh.teamMembers.findBy("team_id", row.id).find((m) => m.user_id === user.id);
       if (already) continue;
-      gh.teamMembers.insert({ team_id: row.id, user_id: user.id, role } as Omit<
-        GitHubTeamMember,
-        "id" | "created_at" | "updated_at"
-      >);
+      gh.teamMembers.insert({ team_id: row.id, user_id: user.id, role });
     }
 
     for (const repoRef of t.repos ?? []) {
@@ -692,10 +695,7 @@ function seedTeams(gh: GitHubStore, teams: GitHubSeedTeam[]): void {
       const repo = requireRepo(gh, owner, name, `teams[${index}] (${t.name})`);
       const already = gh.teamRepos.findBy("team_id", row.id).find((r) => r.repo_id === repo.id);
       if (already) continue;
-      gh.teamRepos.insert({ team_id: row.id, repo_id: repo.id } as Omit<
-        GitHubTeamRepo,
-        "id" | "created_at" | "updated_at"
-      >);
+      gh.teamRepos.insert({ team_id: row.id, repo_id: repo.id });
     }
 
     gh.teams.update(row.id, {
@@ -709,13 +709,19 @@ function seedCollaborators(gh: GitHubStore, collaborators: GitHubSeedCollaborato
   collaborators.forEach((c, index) => {
     const repo = requireRepo(gh, c.owner, c.repo, `collaborators[${index}]`);
     const user = requireUser(gh, c.login, `collaborators[${index}]`);
+    const permission = c.permission ?? "push";
     const already = gh.collaborators.findBy("repo_id", repo.id).find((x) => x.user_id === user.id);
-    if (already) return;
+    if (already) {
+      // The config is the source of truth, matching how the REST PUT reconciles
+      // an existing grant.
+      gh.collaborators.update(already.id, { permission });
+      return;
+    }
     gh.collaborators.insert({
       repo_id: repo.id,
       user_id: user.id,
-      permission: c.permission ?? "push",
-    } as Omit<GitHubCollaborator, "id" | "created_at" | "updated_at">);
+      permission,
+    });
   });
 }
 
@@ -725,11 +731,12 @@ function seedIssues(gh: GitHubStore, issues: GitHubSeedIssue[]): void {
     const repo = requireRepo(gh, iss.owner, iss.repo, context);
     // Author defaults to the first seeded real user. Deliberately NOT the repo
     // owner: an org-owned repo's owner is an org, not a user, so defaulting to it
-    // would make `user` effectively mandatory for every org repo. `ghost` is
-    // emulate's own placeholder account and is never a plausible author.
+    // would make `user` effectively mandatory for every org repo. `ghost` and
+    // `admin` are emulate's own placeholder accounts and are never plausible
+    // authors.
     const author = iss.user
       ? requireUser(gh, iss.user, context)
-      : (gh.users.all().find((u) => u.login !== "ghost") ??
+      : (gh.users.all().find((u) => u.login !== "ghost" && u.login !== "admin") ??
         (() => {
           throw new Error(`github seed: ${context} has no \`user\` and no seeded users to default to.`);
         })());
@@ -748,18 +755,22 @@ function seedIssues(gh: GitHubStore, issues: GitHubSeedIssue[]): void {
         description: null,
         color: "ededed",
         default: false,
-      } as Omit<GitHubLabel, "id" | "created_at" | "updated_at">);
+      });
       gh.labels.update(label.id, { node_id: generateNodeId("Label", label.id) });
       return label.id;
     });
 
     const state = iss.state ?? "open";
     const closed = state === "closed";
+    const title = iss.title.trim();
+    if (!title) {
+      throw new Error(`github seed: ${context} has an empty title — the REST route rejects it too.`);
+    }
     const row = gh.issues.insert({
       node_id: "",
       number: getNextIssueNumber(gh, repo.id),
       repo_id: repo.id,
-      title: iss.title,
+      title,
       body: iss.body ?? null,
       state,
       state_reason: closed ? (iss.state_reason ?? "completed") : (iss.state_reason ?? null),
@@ -770,10 +781,13 @@ function seedIssues(gh: GitHubStore, issues: GitHubSeedIssue[]): void {
       label_ids: labelIds,
       milestone_id: null,
       comments: 0,
-      closed_at: closed ? new Date(0).toISOString() : null,
+      // Deterministic past instant (same one Slack seeding uses as its epoch
+      // base), so a seeded workspace is reproducible and closed issues sort
+      // before anything filed at runtime.
+      closed_at: closed ? SEED_CLOSED_AT : null,
       closed_by_id: closed ? author.id : null,
       is_pull_request: false,
-    } as Omit<GitHubIssue, "id" | "created_at" | "updated_at">);
+    });
     gh.issues.update(row.id, { node_id: generateNodeId("Issue", row.id) });
 
     // Mirror what the REST route maintains alongside the row, so a seeded issue
@@ -797,8 +811,27 @@ function seedIssues(gh: GitHubStore, issues: GitHubSeedIssue[]): void {
       assignee_id: null,
       milestone_title: null,
       rename: null,
-    } as Omit<GitHubIssueEvent, "id" | "created_at" | "updated_at">);
+    });
     gh.issueEvents.update(event.id, { node_id: generateNodeId("IssueEvent", event.id) });
+
+    // Mirror what the close route does, so a seeded closed issue has the same
+    // timeline as one filed and then closed through the API.
+    if (closed) {
+      const closedEvent = gh.issueEvents.insert({
+        node_id: "",
+        repo_id: repo.id,
+        issue_number: row.number,
+        event: "closed",
+        actor_id: author.id,
+        commit_id: null,
+        commit_url: null,
+        label_name: null,
+        assignee_id: null,
+        milestone_title: null,
+        rename: null,
+      });
+      gh.issueEvents.update(closedEvent.id, { node_id: generateNodeId("IssueEvent", closedEvent.id) });
+    }
   });
 }
 

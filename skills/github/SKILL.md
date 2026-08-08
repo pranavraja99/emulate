@@ -135,6 +135,9 @@ github:
       blog: https://github.blog
       twitter_username: github
       site_admin: false
+    - login: developer
+      name: A Developer
+      email: developer@example.com
   orgs:
     - login: my-org
       name: My Organization

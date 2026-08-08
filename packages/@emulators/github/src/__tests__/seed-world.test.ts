@@ -48,16 +48,22 @@ describe("GitHub seed — org membership via teams", () => {
       ],
     });
 
-    const all = await (await app.request("/orgs/acme/members", { headers: auth })).json();
-    expect(all.map((u: { login: string }) => u.login).sort()).toEqual(["alice", "bob"]);
+    const all = (await (await app.request("/orgs/acme/members", { headers: auth })).json()) as Array<{
+      login: string;
+    }>;
+    expect(all.map((u) => u.login).sort()).toEqual(["alice", "bob"]);
 
     // `role` filtering must reflect maintainer -> admin, which is how
     // listOrgMembersDeduped derives org role.
-    const admins = await (await app.request("/orgs/acme/members?role=admin", { headers: auth })).json();
-    expect(admins.map((u: { login: string }) => u.login)).toEqual(["alice"]);
+    const admins = (await (await app.request("/orgs/acme/members?role=admin", { headers: auth })).json()) as Array<{
+      login: string;
+    }>;
+    expect(admins.map((u) => u.login)).toEqual(["alice"]);
 
-    const members = await (await app.request("/orgs/acme/members?role=member", { headers: auth })).json();
-    expect(members.map((u: { login: string }) => u.login)).toEqual(["bob"]);
+    const members = (await (await app.request("/orgs/acme/members?role=member", { headers: auth })).json()) as Array<{
+      login: string;
+    }>;
+    expect(members.map((u) => u.login)).toEqual(["bob"]);
   });
 
   it("membership is queryable per user and the team is listable", async () => {
@@ -68,8 +74,10 @@ describe("GitHub seed — org membership via teams", () => {
     expect((await app.request("/orgs/acme/members/bob", { headers: auth })).status).toBe(204);
     expect((await app.request("/orgs/acme/members/carol", { headers: auth })).status).toBe(404);
 
-    const teams = await (await app.request("/orgs/acme/teams", { headers: auth })).json();
-    expect(teams.map((t: { slug: string }) => t.slug)).toContain("eng");
+    const teams = (await (await app.request("/orgs/acme/teams", { headers: auth })).json()) as Array<{
+      slug: string;
+    }>;
+    expect(teams.map((t) => t.slug)).toContain("eng");
   });
 
   it("derives a slug and keeps member/repo counts consistent", () => {
@@ -107,7 +115,7 @@ describe("GitHub seed — collaborators", () => {
     });
     const res = await app.request("/repos/acme/rovr-platform/collaborators", { headers: auth });
     expect(res.status).toBe(200);
-    const logins = (await res.json()).map((u: { login: string }) => u.login);
+    const logins = ((await res.json()) as Array<{ login: string }>).map((u) => u.login);
     expect(logins).toContain("carol");
   });
 
@@ -120,6 +128,27 @@ describe("GitHub seed — collaborators", () => {
     });
     const rows = gh.collaborators.all().filter((c) => c.permission === "push");
     expect(rows).toHaveLength(1);
+  });
+
+  it("seeded permissions surface through the permission endpoint", async () => {
+    const { app } = seedWorld({
+      collaborators: [{ owner: "acme", repo: "rovr-platform", login: "carol", permission: "maintain" }],
+    });
+    const res = await app.request("/repos/acme/rovr-platform/collaborators/carol/permission", { headers: auth });
+    expect(res.status).toBe(200);
+    expect(((await res.json()) as { permission: string }).permission).toBe("maintain");
+  });
+
+  it("re-seeding a collaborator reconciles a changed permission", async () => {
+    const { app } = seedWorld({
+      collaborators: [
+        { owner: "acme", repo: "rovr-platform", login: "carol", permission: "admin" },
+        { owner: "acme", repo: "rovr-platform", login: "carol", permission: "pull" },
+      ],
+    });
+    const res = await app.request("/repos/acme/rovr-platform/collaborators/carol/permission", { headers: auth });
+    expect(res.status).toBe(200);
+    expect(((await res.json()) as { permission: string }).permission).toBe("pull");
   });
 });
 
@@ -142,10 +171,16 @@ describe("GitHub seed — issue backlog", () => {
 
     const res = await app.request("/repos/acme/rovr-platform/issues?state=all", { headers: auth });
     expect(res.status).toBe(200);
-    const issues = await res.json();
+    const issues = (await res.json()) as Array<{
+      title: string;
+      state: string;
+      user: { login: string };
+      assignees: Array<{ login: string }>;
+      labels: Array<{ name: string }>;
+    }>;
     expect(issues).toHaveLength(2);
 
-    const sso = issues.find((i: { title: string }) => i.title.includes("SSO"));
+    const sso = issues.find((i) => i.title.includes("SSO"))!;
     expect(sso.user.login).toBe("alice");
     expect(sso.assignees.map((a: { login: string }) => a.login)).toEqual(["bob"]);
     expect(sso.labels.map((l: { name: string }) => l.name).sort()).toEqual(["p0", "sso"]);
@@ -159,8 +194,10 @@ describe("GitHub seed — issue backlog", () => {
         { owner: "acme", repo: "rovr-platform", title: "second" },
       ],
     });
-    const issues = await (await app.request("/repos/acme/rovr-platform/issues?state=all", { headers: auth })).json();
-    expect(issues.map((i: { number: number }) => i.number).sort()).toEqual([1, 2]);
+    const issues = (await (
+      await app.request("/repos/acme/rovr-platform/issues?state=all", { headers: auth })
+    ).json()) as Array<{ number: number }>;
+    expect(issues.map((i) => i.number).sort()).toEqual([1, 2]);
 
     // A subsequently *filed* issue must continue the sequence, not collide.
     const created = await app.request("/repos/acme/rovr-platform/issues", {
@@ -169,7 +206,7 @@ describe("GitHub seed — issue backlog", () => {
       body: JSON.stringify({ title: "third" }),
     });
     expect(created.status).toBe(201);
-    expect((await created.json()).number).toBe(3);
+    expect(((await created.json()) as { number: number }).number).toBe(3);
   });
 
   it("maintains open_issues_count and the opened timeline event, like a filed issue", async () => {
@@ -181,7 +218,9 @@ describe("GitHub seed — issue backlog", () => {
       ],
     });
 
-    const repo = await (await app.request("/repos/acme/rovr-platform", { headers: auth })).json();
+    const repo = (await (await app.request("/repos/acme/rovr-platform", { headers: auth })).json()) as {
+      open_issues_count: number;
+    };
     expect(repo.open_issues_count).toBe(2);
 
     // Closed issues carry a reason and a closed_at, as the API reports them.
@@ -202,5 +241,35 @@ describe("GitHub seed — issue backlog", () => {
         issues: [{ owner: "acme", repo: "rovr-platform", title: "x", assignees: ["nobody-xyz"] }],
       }),
     ).toThrow(/unknown user "nobody-xyz"/);
+  });
+
+  it("defaults the author to the first seeded user, not a placeholder account", async () => {
+    const { app } = seedWorld({
+      issues: [{ owner: "acme", repo: "rovr-platform", title: "unattributed" }],
+    });
+    const issues = (await (
+      await app.request("/repos/acme/rovr-platform/issues?state=all", { headers: auth })
+    ).json()) as Array<{ user: { login: string } }>;
+    expect(issues[0].user.login).toBe("alice");
+  });
+
+  it("gives closed issues the same timeline and timestamps as a filed-then-closed one", async () => {
+    const { gh } = seedWorld({
+      issues: [{ owner: "acme", repo: "rovr-platform", title: "done", state: "closed", user: "bob" }],
+    });
+    const events = gh.issueEvents
+      .all()
+      .map((e) => e.event)
+      .sort();
+    expect(events).toEqual(["closed", "opened"]);
+    const closed = gh.issues.all().find((i) => i.state === "closed")!;
+    expect(closed.closed_at).toBe("2023-11-14T22:13:20.000Z");
+    expect(closed.closed_by_id).toBe(closed.user_id);
+  });
+
+  it("throws on an empty title, like the REST route", () => {
+    expect(() => seedWorld({ issues: [{ owner: "acme", repo: "rovr-platform", title: "   " }] })).toThrow(
+      /empty title/,
+    );
   });
 });
