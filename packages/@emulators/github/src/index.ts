@@ -202,13 +202,6 @@ export interface GitHubSeedConfig {
   }>;
 }
 
-/**
- * Fixed instant for synthetic seeded state (same instant Slack seeding uses as
- * its epoch base). Deterministic across runs and safely in the past, so seeded
- * rows never collide with or sort after runtime-created ones.
- */
-const SEED_CLOSED_AT = "2023-11-14T22:13:20.000Z";
-
 function seedDefaults(store: Store, baseUrl: string): void {
   const gh = getGitHubStore(store);
 
@@ -663,6 +656,16 @@ function seedTeams(gh: GitHubStore, teams: GitHubSeedTeam[]): void {
       throw new Error(`github seed: teams[${index}] references unknown org "${t.org}". Seed the org first.`);
     }
     const name = t.name.trim();
+    if (!name) {
+      throw new Error(
+        `github seed: teams[${index}] has an empty name — the REST route rejects it with 422 "name is required".`,
+      );
+    }
+    if (t.privacy !== undefined && t.privacy !== "closed" && t.privacy !== "secret") {
+      throw new Error(
+        `github seed: teams[${index}] (${t.name}) has invalid privacy "${t.privacy}" — expected "closed" or "secret".`,
+      );
+    }
     const slug =
       t.slug ??
       (name
@@ -698,6 +701,12 @@ function seedTeams(gh: GitHubStore, teams: GitHubSeedTeam[]): void {
     for (const raw of t.members ?? []) {
       const login = typeof raw === "string" ? raw : raw.login;
       const role = typeof raw === "string" ? "member" : (raw.role ?? "member");
+      if (role !== "member" && role !== "maintainer") {
+        throw new Error(
+          `github seed: teams[${index}] (${t.name}) has member "${login}" with invalid role "${role}" — ` +
+            `expected "member" or "maintainer".`,
+        );
+      }
       const user = requireUser(gh, login, `teams[${index}] (${t.name})`);
       const already = gh.teamMembers.findBy("team_id", row.id).find((m) => m.user_id === user.id);
       if (already) continue;
@@ -720,10 +729,17 @@ function seedTeams(gh: GitHubStore, teams: GitHubSeedTeam[]): void {
 }
 
 function seedCollaborators(gh: GitHubStore, collaborators: GitHubSeedCollaborator[]): void {
+  const VALID_PERMISSIONS = new Set(["pull", "triage", "push", "maintain", "admin"]);
   collaborators.forEach((c, index) => {
     const repo = requireRepo(gh, c.owner, c.repo, `collaborators[${index}]`);
     const user = requireUser(gh, c.login, `collaborators[${index}]`);
     const permission = c.permission ?? "push";
+    if (!VALID_PERMISSIONS.has(permission)) {
+      throw new Error(
+        `github seed: collaborators[${index}] (${c.login}) has invalid permission "${permission}" — ` +
+          `expected pull, triage, push, maintain, or admin.`,
+      );
+    }
     const already = gh.collaborators.findBy("repo_id", repo.id).find((x) => x.user_id === user.id);
     if (already) {
       // The config is the source of truth, matching how the REST PUT reconciles
@@ -762,7 +778,21 @@ function seedIssues(gh: GitHubStore, issues: GitHubSeedIssue[]): void {
     const labelIds = (iss.labels ?? []).map((name) => getOrCreateLabel(gh, repo, name).id);
 
     const state = iss.state ?? "open";
+    if (state !== "open" && state !== "closed") {
+      throw new Error(`github seed: ${context} has invalid state "${state}" — expected "open" or "closed".`);
+    }
     const closed = state === "closed";
+    if (iss.state_reason !== undefined) {
+      if (!["completed", "not_planned", "reopened"].includes(iss.state_reason)) {
+        throw new Error(
+          `github seed: ${context} has invalid state_reason "${iss.state_reason}" — ` +
+            `expected completed, not_planned, or reopened.`,
+        );
+      }
+      if (!closed) {
+        throw new Error(`github seed: ${context} sets state_reason on an open issue — runtime never produces that.`);
+      }
+    }
     const title = iss.title.trim();
     if (!title) {
       throw new Error(`github seed: ${context} has an empty title — the REST route rejects it too.`);
@@ -773,7 +803,7 @@ function seedIssues(gh: GitHubStore, issues: GitHubSeedIssue[]): void {
       title,
       body: iss.body ?? null,
       state,
-      state_reason: closed ? (iss.state_reason ?? "completed") : (iss.state_reason ?? null),
+      state_reason: closed ? (iss.state_reason ?? "completed") : null,
       locked: iss.locked ?? false,
       active_lock_reason: null,
       user_id: author.id,
@@ -781,22 +811,22 @@ function seedIssues(gh: GitHubStore, issues: GitHubSeedIssue[]): void {
       label_ids: labelIds,
       milestone_id: null,
       comments: 0,
-      // Deterministic past instant (same one Slack seeding uses as its epoch
-      // base), so a seeded workspace is reproducible and closed issues sort
-      // before anything filed at runtime.
-      closed_at: closed ? SEED_CLOSED_AT : null,
-      closed_by_id: closed ? author.id : null,
+      closed_at: null,
+      closed_by_id: null,
       is_pull_request: false,
     });
 
     // Mirror what the REST route maintains alongside the row, so a seeded issue
     // is indistinguishable from a filed one: the repo's open count and the
-    // `opened` (plus `closed` for closed issues) timeline events.
+    // `opened` (plus `closed` for closed issues) timeline events. A closed
+    // issue's closed_at is set to its own created_at — the seed instant — so
+    // the timeline stays ordered (closed_at is never before created_at).
     if (!closed) {
       adjustRepoOpenIssues(gh, repo.id, 1);
     }
     insertIssueEvent(gh, repo, row.number, "opened", author.id);
     if (closed) {
+      gh.issues.update(row.id, { closed_at: row.created_at, closed_by_id: author.id });
       insertIssueEvent(gh, repo, row.number, "closed", author.id);
     }
   });

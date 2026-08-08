@@ -10,10 +10,10 @@ import {
   formatIssue,
   formatRepo,
   formatUser,
-  generateNodeId,
   getNextIssueNumber,
   getOrCreateLabel,
   insertIssueEvent,
+  insertIssueRow,
   lookupRepo,
   timestamp,
 } from "../helpers.js";
@@ -265,10 +265,8 @@ export function issuesRoutes({ app, store, webhooks, baseUrl }: RouteContext): v
       milestoneId = ms.id;
     }
 
-    const num = getNextIssueNumber(gh, repo.id);
-    const row = gh.issues.insert({
-      node_id: "",
-      number: num,
+    const issue = insertIssueRow(gh, {
+      number: getNextIssueNumber(gh, repo.id),
       repo_id: repo.id,
       title: title.trim(),
       body: issueBody,
@@ -284,9 +282,7 @@ export function issuesRoutes({ app, store, webhooks, baseUrl }: RouteContext): v
       closed_at: null,
       closed_by_id: null,
       is_pull_request: false,
-    } as Omit<GitHubIssue, "id" | "created_at" | "updated_at">);
-    gh.issues.update(row.id, { node_id: generateNodeId("Issue", row.id) });
-    const issue = gh.issues.get(row.id)!;
+    });
 
     adjustRepoOpenIssues(gh, repo.id, 1);
 

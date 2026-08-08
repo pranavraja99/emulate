@@ -276,9 +276,6 @@ function seedMessages(ss: SlackStore, messages: SlackSeedMessage[]): void {
         `slack seed: ${context} has a malformed ts "${m.thread_ts ?? ts}" — expected <epoch>.<6 digits>, e.g. "1710000000.000001".`,
       );
     }
-    // Re-seeding is idempotent: a (channel, ts) pair already in the store is
-    // the same message.
-    if (ss.messages.findBy("ts", ts).some((x) => x.channel_id === channelId)) return;
 
     const user = m.user ? resolveUser(m.user, context) : fallbackUser;
     if (!user) {
@@ -288,6 +285,37 @@ function seedMessages(ss: SlackStore, messages: SlackSeedMessage[]): void {
       );
     }
 
+    // Re-seeding the same config is idempotent: a (channel, ts) already holding
+    // the same message is skipped. A ts occupied by a *different* message is an
+    // authoring error (runtime ts are unique) and throws rather than silently
+    // dropping either message.
+    const existing = ss.messages.findBy("ts", ts).find((x) => x.channel_id === channelId);
+    if (existing) {
+      const sameMessage =
+        existing.text === (m.text ?? "") &&
+        existing.user === user &&
+        existing.thread_ts === m.thread_ts &&
+        existing.subtype === m.subtype;
+      if (sameMessage) return;
+      throw new Error(
+        `slack seed: ${context} collides on ts "${ts}" in channel "${m.channel}" with an existing ` +
+          `different message — give it a distinct \`ts\`.`,
+      );
+    }
+
+    if (m.text !== undefined && typeof m.text !== "string") {
+      throw new Error(
+        `slack seed: ${context} has a non-string text — runtime configs are untyped, so this is checked.`,
+      );
+    }
+    if (
+      (m.blocks !== undefined && !Array.isArray(m.blocks)) ||
+      (m.attachments !== undefined && !Array.isArray(m.attachments))
+    ) {
+      throw new Error(
+        `slack seed: ${context} has blocks/attachments that are not arrays — chat.postMessage would reject them.`,
+      );
+    }
     if (!m.text && !m.blocks?.length && !m.attachments?.length) {
       throw new Error(
         `slack seed: ${context} has no text, blocks, or attachments — ` +
@@ -296,14 +324,31 @@ function seedMessages(ss: SlackStore, messages: SlackSeedMessage[]): void {
     }
 
     const reactions = (m.reactions ?? []).map((r, ri) => {
-      const users = (r.users ?? []).map((u) => resolveUser(u, `${context} reaction[${ri}]`));
-      if (users.length === 0 && (r.count ?? 0) < 1) {
+      if (!r.name) {
+        throw new Error(
+          `slack seed: ${context} reaction[${ri}] has no name — reactions.add would reject it with invalid_name.`,
+        );
+      }
+      if ((m.reactions ?? []).slice(0, ri).some((prev) => prev.name === r.name)) {
+        throw new Error(
+          `slack seed: ${context} declares reaction "${r.name}" twice — runtime keeps one entry per name.`,
+        );
+      }
+      const users = [...new Set((r.users ?? []).map((u) => resolveUser(u, `${context} reaction[${ri}]`)))];
+      const count = r.count ?? users.length;
+      if (count < users.length) {
+        throw new Error(
+          `slack seed: ${context} reaction "${r.name}" has count ${count} but ${users.length} users — ` +
+            `count cannot be smaller than the user list.`,
+        );
+      }
+      if (count < 1) {
         throw new Error(
           `slack seed: ${context} reaction "${r.name}" has no users and no count — ` +
             `set \`users\` or a positive \`count\`.`,
         );
       }
-      return { name: r.name, users, count: r.count ?? users.length };
+      return { name: r.name, users, count };
     });
 
     insertSlackMessage(ss, {
@@ -340,7 +385,7 @@ function seedMessages(ss: SlackStore, messages: SlackSeedMessage[]): void {
       if (!parent) {
         throw new Error(
           `slack seed: a reply references thread_ts "${threadTs}" in channel "${channelId}" ` +
-            `but no seeded message carries that ts — the thread parent must be seeded too.`,
+            `but no message in the store carries that ts — the thread parent must be seeded too.`,
         );
       }
       const replyCount = all.filter(
@@ -680,9 +725,10 @@ function seedOAuthInstallation(
 
 /**
  * Resolve a token's user by raw id or seeded name, mirroring the messages path:
- * a dangling reference is an authoring error and throws, and an omitted
- * reference falls back to the first real seeded user (never the built-in admin
- * placeholder).
+ * a dangling reference is an authoring error and throws. An omitted reference
+ * falls back to the first real seeded user, or — in a token-only workspace —
+ * to the built-in admin account, since a token needs some authenticatable
+ * identity and admin is a real seeded row.
  */
 function resolveSeedTokenUserId(ss: SlackStore, userRef: string | undefined, context: string): string {
   if (userRef) {
@@ -694,14 +740,7 @@ function resolveSeedTokenUserId(ss: SlackStore, userRef: string | undefined, con
     }
     return resolved;
   }
-  const fallback = ss.users.all().find((u) => u.user_id !== "U000000001")?.user_id;
-  if (!fallback) {
-    throw new Error(
-      `slack seed: ${context} has no \`user\` and no users are seeded; ` +
-        `seed a user first or set \`user\` explicitly.`,
-    );
-  }
-  return fallback;
+  return ss.users.all().find((u) => u.user_id !== "U000000001")?.user_id ?? "U000000001";
 }
 
 function slugifySlackBotName(value: string): string {

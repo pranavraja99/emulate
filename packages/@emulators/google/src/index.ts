@@ -501,6 +501,24 @@ function seedMessages(store: Store, messages: GoogleSeedMessage[], fallbackEmail
   const gs = getGoogleStore(store);
 
   for (const message of messages) {
+    // A message with no content at all is an authoring error: the API would
+    // never accept it, and clients reading it back get an empty phantom.
+    // (Messages with partial fields are tolerated — the pre-existing seed path
+    // has always built rows for them, and the runtime MIME builder fills gaps.)
+    if (
+      !message.raw &&
+      !message.from &&
+      !message.to &&
+      !message.subject &&
+      !message.body_text &&
+      !message.body_html &&
+      !message.snippet
+    ) {
+      throw new Error(
+        `google seed message ${message.id ?? message.subject ?? "<unnamed>"} is empty — ` +
+          `give it a raw MIME body or at least from/to/subject content.`,
+      );
+    }
     const userEmail = message.user_email ?? fallbackEmail;
     ensureSystemLabels(gs, userEmail);
 

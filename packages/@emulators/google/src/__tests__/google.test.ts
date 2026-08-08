@@ -2774,18 +2774,62 @@ describe("Google seed: message attachments", () => {
   });
 
   it("refuses an attachment with both content and data, or with neither", () => {
+    const baseMsg = {
+      user_email: "testuser@example.com",
+      from: "a@example.com",
+      to: "testuser@example.com",
+      subject: "s",
+    };
     expect(() =>
       seedWith([
         {
           id: "msg_both",
-          user_email: "testuser@example.com",
+          ...baseMsg,
           attachments: [{ filename: "a.txt", content: "x", data: "eA" }],
         },
       ]),
     ).toThrow(/declares both "content" and "data"/);
 
     expect(() =>
-      seedWith([{ id: "msg_neither", user_email: "testuser@example.com", attachments: [{ filename: "a.txt" }] }]),
+      seedWith([
+        {
+          id: "msg_neither",
+          ...baseMsg,
+          attachments: [{ filename: "a.txt" }],
+        },
+      ]),
     ).toThrow(/has no payload/);
+  });
+
+  it("refuses a message with no content at all, like the API", () => {
+    expect(() => seedWith([{ id: "msg_empty", user_email: "testuser@example.com" }])).toThrow(/is empty/);
+  });
+
+  it("is idempotent across re-seeds", () => {
+    const { store } = seedWith([
+      {
+        id: "msg_reseed",
+        user_email: "testuser@example.com",
+        from: "a@example.com",
+        to: "testuser@example.com",
+        subject: "Once",
+      },
+    ]);
+    seedFromConfig(store, base, {
+      messages: [
+        {
+          id: "msg_reseed",
+          user_email: "testuser@example.com",
+          from: "a@example.com",
+          to: "testuser@example.com",
+          subject: "Once",
+        },
+      ],
+    });
+    expect(
+      getGoogleStore(store)
+        .messages.all()
+        .filter((m) => m.gmail_id === "msg_reseed"),
+    ).toHaveLength(1);
   });
 });

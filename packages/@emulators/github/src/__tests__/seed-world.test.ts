@@ -286,7 +286,8 @@ describe("GitHub seed — issue backlog", () => {
       .sort();
     expect(events).toEqual(["closed", "opened"]);
     const closed = gh.issues.all().find((i) => i.state === "closed")!;
-    expect(closed.closed_at).toBe("2023-11-14T22:13:20.000Z");
+    // closed_at is the seed instant — never before created_at, as with runtime closes.
+    expect(closed.closed_at).toBe(closed.created_at);
     expect(closed.closed_by_id).toBe(closed.user_id);
   });
 
@@ -294,5 +295,87 @@ describe("GitHub seed — issue backlog", () => {
     expect(() => seedWorld({ issues: [{ owner: "acme", repo: "rovr-platform", title: "   " }] })).toThrow(
       /empty title/,
     );
+  });
+
+  it("throws on invalid states, state_reasons, team fields and permissions", () => {
+    expect(() =>
+      seedWorld({ issues: [{ owner: "acme", repo: "rovr-platform", title: "x", state: "merged" as any }] }),
+    ).toThrow(/invalid state "merged"/);
+    expect(() =>
+      seedWorld({ issues: [{ owner: "acme", repo: "rovr-platform", title: "x", state_reason: "completed" }] }),
+    ).toThrow(/state_reason on an open issue/);
+    expect(() => seedWorld({ teams: [{ org: "acme", name: "   " }] })).toThrow(/empty name/);
+    expect(() => seedWorld({ teams: [{ org: "acme", name: "T", privacy: "open" as any }] })).toThrow(/invalid privacy/);
+    expect(() =>
+      seedWorld({ teams: [{ org: "acme", name: "T", members: [{ login: "bob", role: "owner" as any }] }] }),
+    ).toThrow(/invalid role "owner"/);
+    expect(() =>
+      seedWorld({
+        collaborators: [{ owner: "acme", repo: "rovr-platform", login: "bob", permission: "owner" as any }],
+      }),
+    ).toThrow(/invalid permission "owner"/);
+  });
+
+  it("falls back to the 'team' slug for un-slugable names and trims team names", () => {
+    const { gh } = seedWorld({ teams: [{ org: "acme", name: "  !!!  ", members: ["bob"] }] });
+    const team = gh.teams.all()[0];
+    expect(team.slug).toBe("team");
+    expect(team.name).toBe("!!!");
+  });
+
+  it("throws when an issue has no user and no real users are seeded", () => {
+    const store = new Store();
+    const webhooks = new WebhookDispatcher();
+    const app = new Hono();
+    githubPlugin.register!(app as any, store, webhooks, base);
+    githubPlugin.seed?.(store, base);
+    expect(() =>
+      seedFromConfig(store, base, {
+        orgs: [{ login: "acme" }],
+        repos: [{ owner: "acme", name: "rovr-platform" }],
+        issues: [{ owner: "acme", repo: "rovr-platform", title: "orphan" }],
+      }),
+    ).toThrow(/no seeded users to default to/);
+  });
+
+  it("re-seeding appends new issues without disturbing existing numbers", async () => {
+    const { app, store } = seedWorld({
+      issues: [{ owner: "acme", repo: "rovr-platform", title: "first" }],
+    });
+    seedFromConfig(store, base, {
+      issues: [{ owner: "acme", repo: "rovr-platform", title: "second" }],
+    });
+    const issues = (await (
+      await app.request("/repos/acme/rovr-platform/issues?state=all", { headers: auth })
+    ).json()) as Array<{ number: number }>;
+    expect(issues.map((i) => i.number).sort()).toEqual([1, 2]);
+  });
+
+  it("closing an issue through the API keeps the shared factories honest", async () => {
+    const { app, gh } = seedWorld({
+      collaborators: [{ owner: "acme", repo: "rovr-platform", login: "alice", permission: "admin" }],
+      issues: [{ owner: "acme", repo: "rovr-platform", title: "close me", user: "alice" }],
+    });
+
+    const res = await app.request("/repos/acme/rovr-platform/issues/1", {
+      method: "PATCH",
+      headers: { ...auth, "content-type": "application/json" },
+      body: JSON.stringify({ state: "closed" }),
+    });
+    expect(res.status).toBe(200);
+
+    const issue = gh.issues.all().find((i) => i.number === 1)!;
+    expect(issue.state).toBe("closed");
+    expect(issue.closed_at).not.toBeNull();
+    expect(issue.closed_by_id).toBe(issue.user_id);
+    expect(
+      gh.issueEvents
+        .all()
+        .filter((e) => e.issue_number === 1)
+        .map((e) => e.event)
+        .sort(),
+    ).toEqual(["closed", "opened"]);
+    const repo = gh.repos.get(issue.repo_id)!;
+    expect(repo.open_issues_count).toBe(0);
   });
 });
