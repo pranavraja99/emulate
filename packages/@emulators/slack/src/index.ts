@@ -260,6 +260,8 @@ function seedMessages(ss: SlackStore, messages: SlackSeedMessage[]): void {
     return resolved;
   };
 
+  const insertedKeys = new Set<string>();
+
   messages.forEach((m, index) => {
     const context = `message[${index}]`;
     const channelId = channelIds.has(m.channel) ? m.channel : channelByName.get(m.channel);
@@ -282,24 +284,6 @@ function seedMessages(ss: SlackStore, messages: SlackSeedMessage[]): void {
       throw new Error(
         `slack seed: ${context} has no \`user\` and no users are seeded; ` +
           `seed a user first or set \`user\` explicitly.`,
-      );
-    }
-
-    // Re-seeding the same config is idempotent: a (channel, ts) already holding
-    // the same message is skipped. A ts occupied by a *different* message is an
-    // authoring error (runtime ts are unique) and throws rather than silently
-    // dropping either message.
-    const existing = ss.messages.findBy("ts", ts).find((x) => x.channel_id === channelId);
-    if (existing) {
-      const sameMessage =
-        existing.text === (m.text ?? "") &&
-        existing.user === user &&
-        existing.thread_ts === m.thread_ts &&
-        existing.subtype === m.subtype;
-      if (sameMessage) return;
-      throw new Error(
-        `slack seed: ${context} collides on ts "${ts}" in channel "${m.channel}" with an existing ` +
-          `different message — give it a distinct \`ts\`.`,
       );
     }
 
@@ -334,6 +318,9 @@ function seedMessages(ss: SlackStore, messages: SlackSeedMessage[]): void {
           `slack seed: ${context} declares reaction "${r.name}" twice — runtime keeps one entry per name.`,
         );
       }
+      if (r.count !== undefined && (typeof r.count !== "number" || !Number.isFinite(r.count))) {
+        throw new Error(`slack seed: ${context} reaction "${r.name}" has a non-numeric count "${String(r.count)}".`);
+      }
       const users = [...new Set((r.users ?? []).map((u) => resolveUser(u, `${context} reaction[${ri}]`)))];
       const count = r.count ?? users.length;
       if (count < users.length) {
@@ -351,6 +338,28 @@ function seedMessages(ss: SlackStore, messages: SlackSeedMessage[]): void {
       return { name: r.name, users, count };
     });
 
+    // Re-seeding the same config is idempotent: a (channel, ts) already holding
+    // the same message is skipped. A ts occupied by a *different* message is an
+    // authoring error (runtime ts are unique) and throws rather than silently
+    // dropping either message.
+    const existing = ss.messages.findBy("ts", ts).find((x) => x.channel_id === channelId);
+    if (existing) {
+      const sameMessage =
+        existing.text === (m.text ?? "") &&
+        existing.user === user &&
+        existing.thread_ts === m.thread_ts &&
+        existing.subtype === m.subtype &&
+        JSON.stringify(existing.blocks ?? null) === JSON.stringify(m.blocks ?? null) &&
+        JSON.stringify(existing.attachments ?? null) === JSON.stringify(m.attachments ?? null) &&
+        JSON.stringify(existing.metadata ?? null) === JSON.stringify(m.metadata ?? null) &&
+        JSON.stringify(existing.reactions) === JSON.stringify(reactions);
+      if (sameMessage) return;
+      throw new Error(
+        `slack seed: ${context} collides on ts "${ts}" in channel "${m.channel}" with an existing ` +
+          `different message — give it a distinct \`ts\`.`,
+      );
+    }
+
     insertSlackMessage(ss, {
       ts,
       channel_id: channelId,
@@ -363,16 +372,27 @@ function seedMessages(ss: SlackStore, messages: SlackSeedMessage[]): void {
       ...(m.metadata ? { metadata: m.metadata } : {}),
       reactions,
     });
+    insertedKeys.add(`${channelId}|${ts}`);
   });
 
   // Recompute thread parents from the replies actually seeded. Done as a second
   // pass so a reply may appear before its parent in the config. Replies are
   // keyed by their (channel, thread_ts) so the parent lookup never depends on
-  // concatenating ids.
+  // concatenating ids. The orphan check is scoped to replies *this call*
+  // inserted: runtime-created dangling thread_ts (an orphaned reply, or a
+  // thread whose parent was deleted) is legitimate and must not blame the
+  // config.
   const all = ss.messages.all();
   const repliesByParent = new Map<string, Map<string, string[]>>();
   for (const msg of all) {
     if (!msg.thread_ts || msg.thread_ts === msg.ts) continue;
+    const parent = all.find((candidate) => candidate.channel_id === msg.channel_id && candidate.ts === msg.thread_ts);
+    if (!parent && insertedKeys.has(`${msg.channel_id}|${msg.ts}`)) {
+      throw new Error(
+        `slack seed: a reply references thread_ts "${msg.thread_ts}" in channel "${msg.channel_id}" ` +
+          `but no message in the store carries that ts — the thread parent must be seeded too.`,
+      );
+    }
     let byParent = repliesByParent.get(msg.channel_id);
     if (!byParent) repliesByParent.set(msg.channel_id, (byParent = new Map()));
     const users = byParent.get(msg.thread_ts) ?? [];
@@ -382,12 +402,9 @@ function seedMessages(ss: SlackStore, messages: SlackSeedMessage[]): void {
   for (const [channelId, byParent] of repliesByParent) {
     for (const [threadTs, replyUsers] of byParent) {
       const parent = all.find((msg) => msg.channel_id === channelId && msg.ts === threadTs);
-      if (!parent) {
-        throw new Error(
-          `slack seed: a reply references thread_ts "${threadTs}" in channel "${channelId}" ` +
-            `but no message in the store carries that ts — the thread parent must be seeded too.`,
-        );
-      }
+      // Runtime-created dangling thread_ts (orphaned replies) has no parent to
+      // update; only replies seeded by this call are checked for orphans above.
+      if (!parent) continue;
       const replyCount = all.filter(
         (msg) => msg.channel_id === channelId && msg.thread_ts === threadTs && msg.ts !== threadTs,
       ).length;

@@ -122,6 +122,7 @@ slack:
       user: developer
       text: I can pick it up this sprint
       thread_ts: "1710000000.000001"
+      ts: "1710000000.000002"
   bots:
     - name: my-bot
   oauth_apps:

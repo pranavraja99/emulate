@@ -5230,6 +5230,63 @@ describe("Slack plugin - seedFromConfig message history", () => {
     ).toThrow(/collides on ts "1710000000.000001"/);
   });
 
+  it("throws when a re-seed changes reactions on a message with the same ts", () => {
+    const store = new Store();
+    const webhooks = new WebhookDispatcher();
+    const app = new Hono();
+    slackPlugin.register!(app as any, store, webhooks, base);
+    slackPlugin.seed?.(store, base);
+    const config = {
+      users: [{ name: "alice" }],
+      channels: [{ name: "engineering" }],
+      messages: [{ channel: "engineering", user: "alice", text: "x", ts: "1710000000.000001" }],
+    };
+    seedFromConfig(store, base, config);
+    expect(() =>
+      seedFromConfig(store, base, {
+        ...config,
+        messages: [
+          {
+            channel: "engineering",
+            user: "alice",
+            text: "x",
+            ts: "1710000000.000001",
+            reactions: [{ name: "rocket", users: ["alice"] }],
+          },
+        ],
+      }),
+    ).toThrow(/collides on ts/);
+  });
+
+  it("re-seeding after runtime-created orphaned threads does not blame the config", async () => {
+    const { app, store } = createTestApp();
+    const ss = getSlackStore(store);
+    const ch = ss.channels.all()[0];
+
+    // Runtime path: a reply to a nonexistent parent is accepted (parent update
+    // is guarded by `if (parent)`), leaving a legitimate dangling thread_ts.
+    await app.request(`${base}/api/chat.postMessage`, {
+      method: "POST",
+      headers: authHeaders(),
+      body: JSON.stringify({ channel: ch.channel_id, text: "orphaned runtime reply", thread_ts: "1710000000.000099" }),
+    });
+
+    // A later seed — even an empty one — must not throw on that runtime state.
+    expect(() => seedFromConfig(store, base, { messages: [] })).not.toThrow();
+    seedFromConfig(store, base, {
+      messages: [{ channel: ch.channel_id, user: "U000000001", text: "seeded after runtime", ts: "1710000000.000100" }],
+    });
+    expect(ss.messages.all().some((m) => m.text === "seeded after runtime")).toBe(true);
+  });
+
+  it("rejects a non-numeric reaction count", () => {
+    expect(() =>
+      seedWorkspace([
+        { channel: "engineering", text: "x", reactions: [{ name: "rocket", count: "5" as unknown as number }] },
+      ]),
+    ).toThrow(/non-numeric count/);
+  });
+
   it("stores seeded blocks, attachments, metadata and subtype verbatim", () => {
     const blocks = [{ type: "section", text: { type: "plain_text", text: "seeded blocks" } }];
     const attachments = [{ color: "#36a64f", text: "seeded attachment" }];
