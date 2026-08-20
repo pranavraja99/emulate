@@ -3,8 +3,17 @@ import type { Hono } from "@emulators/core";
 import type { ServicePlugin, Store, WebhookDispatcher, TokenMap, AppEnv, RouteContext } from "@emulators/core";
 import { getGitHubStore } from "./store.js";
 import type { GitHubStore } from "./store.js";
-import type { GitHubAppInstallation } from "./entities.js";
-import { generateNodeId, generateSha } from "./helpers.js";
+import type {
+  GitHubAppInstallation,
+  GitHubCollaborator,
+  GitHubIssue,
+  GitHubIssueEvent,
+  GitHubLabel,
+  GitHubTeam,
+  GitHubTeamMember,
+  GitHubTeamRepo,
+} from "./entities.js";
+import { generateNodeId, generateSha, getNextIssueNumber } from "./helpers.js";
 import { usersRoutes } from "./routes/users.js";
 import { reposRoutes } from "./routes/repos.js";
 import { issuesRoutes } from "./routes/issues.js";
@@ -134,6 +143,57 @@ export interface GitHubSeedConfig {
       permissions?: Record<string, string>;
       events?: string[];
     }>;
+  }>;
+  /**
+   * Org teams. **This is also how org membership is seeded**, because
+   * `GET /orgs/:org/members` derives its answer from team membership
+   * (`listOrgMembersDeduped`) rather than from a standalone member list — a
+   * `maintainer` surfaces as org role `admin`, a `member` as `member`.
+   *
+   * Without this an org can be seeded with users and still report **zero
+   * members**, which makes any access-review or offboarding scenario
+   * inexpressible.
+   */
+  teams?: Array<{
+    org: string;
+    name: string;
+    slug?: string;
+    description?: string;
+    privacy?: "closed" | "secret";
+    permission?: string;
+    /** Logins, or `{ login, role }` to make someone a maintainer (org admin). */
+    members?: Array<string | { login: string; role?: "member" | "maintainer" }>;
+    /** Repo names granted to the team, `owner/name` or bare `name`. */
+    repos?: string[];
+  }>;
+  /** Repo-level access grants, separate from org membership. */
+  collaborators?: Array<{
+    owner: string;
+    repo: string;
+    login: string;
+    permission?: "pull" | "triage" | "push" | "maintain" | "admin";
+  }>;
+  /**
+   * Issue backlog. Numbers are allocated exactly as the REST route does, and
+   * `repo.open_issues_count` and the `opened` timeline event are maintained, so
+   * a seeded issue is indistinguishable from one filed through the API.
+   */
+  issues?: Array<{
+    owner: string;
+    repo: string;
+    title: string;
+    body?: string;
+    /**
+     * Author login. Defaults to the first seeded real user — deliberately not
+     * the repo owner, since an org-owned repo's owner is an org, not a user.
+     */
+    user?: string;
+    state?: "open" | "closed";
+    state_reason?: "completed" | "not_planned" | "reopened";
+    assignees?: string[];
+    /** Label names; created on the repo if absent. */
+    labels?: string[];
+    locked?: boolean;
   }>;
 }
 
@@ -547,6 +607,199 @@ export function seedFromConfig(store: Store, baseUrl: string, config: GitHubSeed
       }
     }
   }
+
+  if (config.teams) {
+    seedTeams(gh, config.teams);
+  }
+
+  if (config.collaborators) {
+    seedCollaborators(gh, config.collaborators);
+  }
+
+  if (config.issues) {
+    seedIssues(gh, config.issues);
+  }
+}
+
+type GitHubSeedTeam = NonNullable<GitHubSeedConfig["teams"]>[number];
+type GitHubSeedCollaborator = NonNullable<GitHubSeedConfig["collaborators"]>[number];
+type GitHubSeedIssue = NonNullable<GitHubSeedConfig["issues"]>[number];
+
+/** Resolve a login to a seeded user, or throw naming the bad reference. */
+function requireUser(gh: GitHubStore, login: string, context: string) {
+  const user = gh.users.findOneBy("login", login);
+  if (!user) {
+    throw new Error(`github seed: ${context} references unknown user "${login}". Seed the user first.`);
+  }
+  return user;
+}
+
+/** Resolve `owner/repo` to a seeded repo, or throw naming the bad reference. */
+function requireRepo(gh: GitHubStore, owner: string, repo: string, context: string) {
+  const full = `${owner}/${repo}`;
+  const found = gh.repos.findOneBy("full_name", full);
+  if (!found) {
+    throw new Error(`github seed: ${context} references unknown repo "${full}". Seed the repo first.`);
+  }
+  return found;
+}
+
+function seedTeams(gh: GitHubStore, teams: GitHubSeedTeam[]): void {
+  teams.forEach((t, index) => {
+    const org = gh.orgs.findOneBy("login", t.org);
+    if (!org) {
+      throw new Error(`github seed: teams[${index}] references unknown org "${t.org}". Seed the org first.`);
+    }
+    const slug =
+      t.slug ??
+      t.name
+        .toLowerCase()
+        .replace(/[^a-z0-9]+/g, "-")
+        .replace(/^-|-$/g, "");
+    const existing = gh.teams.all().find((x) => x.org_id === org.id && x.slug === slug);
+    const row =
+      existing ??
+      gh.teams.insert({
+        node_id: "",
+        name: t.name,
+        slug,
+        description: t.description ?? null,
+        privacy: t.privacy ?? "closed",
+        permission: t.permission ?? "pull",
+        org_id: org.id,
+        parent_id: null,
+        members_count: 0,
+        repos_count: 0,
+      } as Omit<GitHubTeam, "id" | "created_at" | "updated_at">);
+    if (!existing) {
+      gh.teams.update(row.id, { node_id: generateNodeId("Team", row.id) });
+    }
+
+    for (const raw of t.members ?? []) {
+      const login = typeof raw === "string" ? raw : raw.login;
+      const role = typeof raw === "string" ? "member" : (raw.role ?? "member");
+      const user = requireUser(gh, login, `teams[${index}] (${t.name})`);
+      const already = gh.teamMembers.findBy("team_id", row.id).find((m) => m.user_id === user.id);
+      if (already) continue;
+      gh.teamMembers.insert({ team_id: row.id, user_id: user.id, role } as Omit<
+        GitHubTeamMember,
+        "id" | "created_at" | "updated_at"
+      >);
+    }
+
+    for (const repoRef of t.repos ?? []) {
+      const [owner, name] = repoRef.includes("/") ? (repoRef.split("/") as [string, string]) : [t.org, repoRef];
+      const repo = requireRepo(gh, owner, name, `teams[${index}] (${t.name})`);
+      const already = gh.teamRepos.findBy("team_id", row.id).find((r) => r.repo_id === repo.id);
+      if (already) continue;
+      gh.teamRepos.insert({ team_id: row.id, repo_id: repo.id } as Omit<
+        GitHubTeamRepo,
+        "id" | "created_at" | "updated_at"
+      >);
+    }
+
+    gh.teams.update(row.id, {
+      members_count: gh.teamMembers.findBy("team_id", row.id).length,
+      repos_count: gh.teamRepos.findBy("team_id", row.id).length,
+    });
+  });
+}
+
+function seedCollaborators(gh: GitHubStore, collaborators: GitHubSeedCollaborator[]): void {
+  collaborators.forEach((c, index) => {
+    const repo = requireRepo(gh, c.owner, c.repo, `collaborators[${index}]`);
+    const user = requireUser(gh, c.login, `collaborators[${index}]`);
+    const already = gh.collaborators.findBy("repo_id", repo.id).find((x) => x.user_id === user.id);
+    if (already) return;
+    gh.collaborators.insert({
+      repo_id: repo.id,
+      user_id: user.id,
+      permission: c.permission ?? "push",
+    } as Omit<GitHubCollaborator, "id" | "created_at" | "updated_at">);
+  });
+}
+
+function seedIssues(gh: GitHubStore, issues: GitHubSeedIssue[]): void {
+  issues.forEach((iss, index) => {
+    const context = `issues[${index}] (${iss.title})`;
+    const repo = requireRepo(gh, iss.owner, iss.repo, context);
+    // Author defaults to the first seeded real user. Deliberately NOT the repo
+    // owner: an org-owned repo's owner is an org, not a user, so defaulting to it
+    // would make `user` effectively mandatory for every org repo. `ghost` is
+    // emulate's own placeholder account and is never a plausible author.
+    const author = iss.user
+      ? requireUser(gh, iss.user, context)
+      : (gh.users.all().find((u) => u.login !== "ghost") ??
+        (() => {
+          throw new Error(`github seed: ${context} has no \`user\` and no seeded users to default to.`);
+        })());
+
+    const assigneeIds = (iss.assignees ?? []).map((a) => requireUser(gh, a, context).id);
+
+    // Labels are created on the repo when absent, matching how the REST route
+    // treats label names it hasn't seen.
+    const labelIds = (iss.labels ?? []).map((name) => {
+      const existing = gh.labels.findBy("repo_id", repo.id).find((l) => l.name === name);
+      if (existing) return existing.id;
+      const label = gh.labels.insert({
+        node_id: "",
+        repo_id: repo.id,
+        name,
+        description: null,
+        color: "ededed",
+        default: false,
+      } as Omit<GitHubLabel, "id" | "created_at" | "updated_at">);
+      gh.labels.update(label.id, { node_id: generateNodeId("Label", label.id) });
+      return label.id;
+    });
+
+    const state = iss.state ?? "open";
+    const closed = state === "closed";
+    const row = gh.issues.insert({
+      node_id: "",
+      number: getNextIssueNumber(gh, repo.id),
+      repo_id: repo.id,
+      title: iss.title,
+      body: iss.body ?? null,
+      state,
+      state_reason: closed ? (iss.state_reason ?? "completed") : (iss.state_reason ?? null),
+      locked: iss.locked ?? false,
+      active_lock_reason: null,
+      user_id: author.id,
+      assignee_ids: assigneeIds,
+      label_ids: labelIds,
+      milestone_id: null,
+      comments: 0,
+      closed_at: closed ? new Date(0).toISOString() : null,
+      closed_by_id: closed ? author.id : null,
+      is_pull_request: false,
+    } as Omit<GitHubIssue, "id" | "created_at" | "updated_at">);
+    gh.issues.update(row.id, { node_id: generateNodeId("Issue", row.id) });
+
+    // Mirror what the REST route maintains alongside the row, so a seeded issue
+    // is indistinguishable from a filed one: the repo's open count and an
+    // `opened` timeline event.
+    if (!closed) {
+      const current = gh.repos.get(repo.id);
+      if (current) {
+        gh.repos.update(repo.id, { open_issues_count: current.open_issues_count + 1 });
+      }
+    }
+    const event = gh.issueEvents.insert({
+      node_id: "",
+      repo_id: repo.id,
+      issue_number: row.number,
+      event: "opened",
+      actor_id: author.id,
+      commit_id: null,
+      commit_url: null,
+      label_name: null,
+      assignee_id: null,
+      milestone_title: null,
+      rename: null,
+    } as Omit<GitHubIssueEvent, "id" | "created_at" | "updated_at">);
+    gh.issueEvents.update(event.id, { node_id: generateNodeId("IssueEvent", event.id) });
+  });
 }
 
 function findInstallationsForRepo(

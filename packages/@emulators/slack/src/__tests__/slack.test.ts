@@ -4833,3 +4833,157 @@ describe("Slack plugin - Message Inspector", () => {
     expect(eventsHtml).toContain("Last Errors");
   });
 });
+
+describe("Slack plugin - seedFromConfig message history", () => {
+  const seedWorkspace = (messages: NonNullable<Parameters<typeof seedFromConfig>[2]["messages"]>) => {
+    const store = new Store();
+    const webhooks = new WebhookDispatcher();
+    const app = new Hono();
+    slackPlugin.register!(app as any, store, webhooks, base);
+    slackPlugin.seed?.(store, base);
+    seedFromConfig(store, base, {
+      users: [{ name: "alice" }, { name: "bob" }],
+      channels: [{ name: "engineering" }, { name: "sales" }],
+      messages,
+    });
+    return getSlackStore(store);
+  };
+
+  it("seeds messages into channels resolved by name, attributed to the named user", () => {
+    const ss = seedWorkspace([
+      { channel: "engineering", user: "alice", text: "shipping the SSO work today" },
+      { channel: "sales", user: "bob", text: "BigCo renewal is at risk" },
+    ]);
+
+    const engineering = ss.channels.findOneBy("name", "engineering")!;
+    const alice = ss.users.findOneBy("name", "alice")!;
+    const seeded = ss.messages.all().filter((m) => m.channel_id === engineering.channel_id);
+
+    expect(seeded).toHaveLength(1);
+    expect(seeded[0].text).toBe("shipping the SSO work today");
+    expect(seeded[0].user).toBe(alice.user_id);
+    expect(seeded[0].type).toBe("message");
+    // Defaults must match what chat.postMessage produces.
+    expect(seeded[0].reply_count).toBe(0);
+    expect(seeded[0].reply_users).toEqual([]);
+    expect(seeded[0].reactions).toEqual([]);
+  });
+
+  it("accepts raw channel and user ids as well as names", () => {
+    const store = new Store();
+    const webhooks = new WebhookDispatcher();
+    const app = new Hono();
+    slackPlugin.register!(app as any, store, webhooks, base);
+    slackPlugin.seed?.(store, base);
+    seedFromConfig(store, base, { users: [{ name: "alice" }], channels: [{ name: "engineering" }] });
+
+    const ss = getSlackStore(store);
+    const channelId = ss.channels.findOneBy("name", "engineering")!.channel_id;
+    const userId = ss.users.findOneBy("name", "alice")!.user_id;
+
+    seedFromConfig(store, base, {
+      messages: [{ channel: channelId, user: userId, text: "by id" }],
+    });
+
+    const seeded = ss.messages.all().find((m) => m.text === "by id")!;
+    expect(seeded.channel_id).toBe(channelId);
+    expect(seeded.user).toBe(userId);
+  });
+
+  it("derives deterministic timestamps so a seeded workspace is reproducible", () => {
+    const first = seedWorkspace([
+      { channel: "engineering", text: "a" },
+      { channel: "engineering", text: "b" },
+    ]);
+    const second = seedWorkspace([
+      { channel: "engineering", text: "a" },
+      { channel: "engineering", text: "b" },
+    ]);
+
+    const tsOf = (ss: ReturnType<typeof getSlackStore>) =>
+      ss.messages
+        .all()
+        .map((m) => m.ts)
+        .sort();
+
+    expect(tsOf(first)).toEqual(tsOf(second));
+    // Seeded history sorts before anything the runtime clock produces.
+    for (const ts of tsOf(first)) {
+      expect(Number(ts)).toBeLessThan(Math.floor(Date.now() / 1000));
+    }
+  });
+
+  it("honours an explicit ts", () => {
+    const ss = seedWorkspace([{ channel: "engineering", text: "pinned in time", ts: "1710000000.000100" }]);
+    expect(ss.messages.all()[0].ts).toBe("1710000000.000100");
+  });
+
+  it("recomputes thread parents so seeded threads match runtime-built ones", () => {
+    const ss = seedWorkspace([
+      { channel: "engineering", user: "alice", text: "parent", ts: "1710000000.000001" },
+      {
+        channel: "engineering",
+        user: "bob",
+        text: "reply one",
+        thread_ts: "1710000000.000001",
+        ts: "1710000000.000002",
+      },
+      {
+        channel: "engineering",
+        user: "bob",
+        text: "reply two",
+        thread_ts: "1710000000.000001",
+        ts: "1710000000.000003",
+      },
+    ]);
+
+    const bob = ss.users.findOneBy("name", "bob")!;
+    const parent = ss.messages.all().find((m) => m.ts === "1710000000.000001")!;
+    expect(parent.reply_count).toBe(2);
+    // Deduplicated — two replies from the same person is still one reply_user.
+    expect(parent.reply_users).toEqual([bob.user_id]);
+  });
+
+  it("resolves a reply declared before its parent", () => {
+    const ss = seedWorkspace([
+      {
+        channel: "engineering",
+        user: "bob",
+        text: "reply first",
+        thread_ts: "1710000000.000001",
+        ts: "1710000000.000002",
+      },
+      { channel: "engineering", user: "alice", text: "parent second", ts: "1710000000.000001" },
+    ]);
+
+    const parent = ss.messages.all().find((m) => m.ts === "1710000000.000001")!;
+    expect(parent.reply_count).toBe(1);
+  });
+
+  it("seeds reactions, defaulting count to the number of users", () => {
+    const ss = seedWorkspace([
+      {
+        channel: "engineering",
+        text: "ship it",
+        reactions: [
+          { name: "rocket", users: ["U1", "U2"] },
+          { name: "eyes", count: 5 },
+        ],
+      },
+    ]);
+
+    const msg = ss.messages.all()[0];
+    expect(msg.reactions).toEqual([
+      { name: "rocket", users: ["U1", "U2"], count: 2 },
+      { name: "eyes", users: [], count: 5 },
+    ]);
+  });
+
+  it("throws on an unknown channel rather than silently dropping the message", () => {
+    expect(() => seedWorkspace([{ channel: "nope", text: "lost" }])).toThrow(/unknown channel "nope"/);
+  });
+
+  it("throws on an unknown user rather than misattributing the message", () => {
+    expect(() => seedWorkspace([{ channel: "engineering", user: "ghost", text: "x" }])).toThrow(/unknown user "ghost"/);
+  });
+});

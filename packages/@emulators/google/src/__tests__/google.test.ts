@@ -1997,6 +1997,60 @@ describe("Google plugin integration", () => {
     expect(drive.files.map((file) => file.id)).toContain(created.spreadsheetId);
   });
 
+  it("appends after a BOUNDED range, which is the standard header-range idiom", async () => {
+    // `values.append` documents its range as a hint used to find the logical table: "values will be
+    // appended to the next row of the table". So `Sheet1!A1:D1` — pointing at a header row — is a
+    // normal call, and real Sheets appends BELOW it rather than refusing.
+    //
+    // This used to 400 with "Unable to parse range". The append target was computed inside the
+    // hint's own bounds, so A1:D1 gave endRow 1, the header filled row 1, and the target became
+    // startRow 2 with endRow 1 — which `valuesFitRange` rejects. The same server accepted that
+    // exact range for `values:batchGet`, so it disagreed with itself as well as with Google.
+    const created = await (
+      await jsonRequest(app, "/v4/spreadsheets", {
+        method: "POST",
+        body: { properties: { title: "Bounded append" } },
+      })
+    ).json();
+
+    const header = await jsonRequest(
+      app,
+      `/v4/spreadsheets/${created.spreadsheetId}/values/Sheet1!A1:D1?valueInputOption=USER_ENTERED`,
+      { method: "PUT", body: { values: [["Vendor", "Month", "Amount", "Received"]] } },
+    );
+    expect(header.status).toBe(200);
+
+    const appended = await jsonRequest(
+      app,
+      `/v4/spreadsheets/${created.spreadsheetId}/values/Sheet1!A1:D1:append?valueInputOption=USER_ENTERED`,
+      { method: "POST", body: { values: [["Acme", "2026-06", "100", "yes"]] } },
+    );
+    expect(appended.status).toBe(200);
+
+    // It landed after the header rather than overwriting it.
+    const read = await jsonRequest(app, `/v4/spreadsheets/${created.spreadsheetId}/values/Sheet1!A1:D5`);
+    const body = await read.json();
+    expect(body.values[0][0]).toBe("Vendor");
+    expect(body.values[1]).toEqual(["Acme", "2026-06", "100", "yes"]);
+
+    // A row WIDER than the hint is still appended — Google grows the grid rather than refusing.
+    const wider = await jsonRequest(
+      app,
+      `/v4/spreadsheets/${created.spreadsheetId}/values/Sheet1!A1:B1:append?valueInputOption=USER_ENTERED`,
+      { method: "POST", body: { values: [["a", "b", "c", "d", "e"]] } },
+    );
+    expect(wider.status).toBe(200);
+
+    // But a range naming a sheet that does not exist is still rejected, so this did not simply
+    // stop validating.
+    const bogus = await jsonRequest(
+      app,
+      `/v4/spreadsheets/${created.spreadsheetId}/values/NoSuchTab!A1:B1:append?valueInputOption=USER_ENTERED`,
+      { method: "POST", body: { values: [["x"]] } },
+    );
+    expect(bogus.status).toBe(400);
+  });
+
   it("preserves concurrent sheet writes and appends", async () => {
     const createRes = await jsonRequest(app, "/v4/spreadsheets", {
       method: "POST",
@@ -2588,5 +2642,172 @@ describe("Google plugin integration", () => {
         .filter((entry) => entry.paragraphMarker?.style.alignment === "CENTER")
         .map((entry) => entry.paragraphMarker),
     ).toEqual([{ style: { alignment: "CENTER" } }]);
+  });
+});
+
+describe("Google seed: message attachments", () => {
+  const CSV = "user,role,approved\ndana,engineer,no\n";
+
+  function seedWith(messages: Parameters<typeof seedFromConfig>[2]["messages"]) {
+    const { app, store } = createTestApp();
+    seedFromConfig(store, base, { messages });
+    return { app, store };
+  }
+
+  function storedAttachments(store: Store, gmailId: string) {
+    return getGoogleStore(store)
+      .attachments.all()
+      .filter((attachment) => attachment.message_gmail_id === gmailId);
+  }
+
+  it("seeds an attachment from inline content and serves it like any other", async () => {
+    const { app, store } = seedWith([
+      {
+        id: "msg_access_review",
+        user_email: "testuser@example.com",
+        from: "Compliance <compliance@example.com>",
+        to: "testuser@example.com",
+        subject: "Q2 access review",
+        body_text: "Attached is the current access matrix.",
+        label_ids: ["INBOX"],
+        attachments: [{ filename: "access.csv", mime_type: "text/csv", content: CSV }],
+      },
+    ]);
+
+    // Stored shape mirrors what parseRawMessage would have produced.
+    const [stored] = storedAttachments(store, "msg_access_review");
+    expect(stored).toMatchObject({
+      filename: "access.csv",
+      mime_type: "text/csv",
+      disposition: "attachment",
+      transfer_encoding: "base64",
+      size: Buffer.byteLength(CSV, "utf8"),
+    });
+    expect(Buffer.from(stored.data, "base64url").toString("utf8")).toBe(CSV);
+
+    // ... and surfaces through the ordinary read path, not a special one.
+    const messageRes = await app.request(`${base}/gmail/v1/users/me/messages/msg_access_review`, {
+      headers: authHeaders(),
+    });
+    const message = (await messageRes.json()) as {
+      payload: {
+        mimeType: string;
+        parts?: Array<{ filename?: string; body?: { attachmentId?: string; size?: number } }>;
+      };
+    };
+    expect(message.payload.mimeType).toBe("multipart/mixed");
+    const part = message.payload.parts?.find((p) => p.filename === "access.csv");
+    expect(part?.body?.size).toBe(Buffer.byteLength(CSV, "utf8"));
+
+    const attachmentRes = await app.request(
+      `${base}/gmail/v1/users/me/messages/msg_access_review/attachments/${part!.body!.attachmentId}`,
+      { headers: authHeaders() },
+    );
+    expect(attachmentRes.status).toBe(200);
+    const fetched = (await attachmentRes.json()) as { data: string };
+    expect(Buffer.from(fetched.data, "base64url").toString("utf8")).toBe(CSV);
+
+    // The strongest signal that it went through the real path: search finds it.
+    const searchRes = await app.request(
+      `${base}/gmail/v1/users/me/messages?q=${encodeURIComponent("has:attachment")}`,
+      {
+        headers: authHeaders(),
+      },
+    );
+    const found = (await searchRes.json()) as { messages: Array<{ id: string }> };
+    expect(found.messages.map((m) => m.id)).toContain("msg_access_review");
+  });
+
+  it("accepts a pre-encoded payload and derives its size", () => {
+    const { store } = seedWith([
+      {
+        id: "msg_preencoded",
+        user_email: "testuser@example.com",
+        subject: "Report",
+        attachments: [
+          {
+            filename: "report.bin",
+            // Standard base64 (not url-safe) to prove normalisation happens.
+            data: Buffer.from("payload-bytes", "utf8").toString("base64"),
+          },
+        ],
+      },
+    ]);
+
+    const [stored] = storedAttachments(store, "msg_preencoded");
+    expect(stored.mime_type).toBe("application/octet-stream");
+    expect(stored.size).toBe(Buffer.byteLength("payload-bytes", "utf8"));
+    expect(Buffer.from(stored.data, "base64url").toString("utf8")).toBe("payload-bytes");
+  });
+
+  it("stores a seeded attachment identically to one parsed from raw MIME", async () => {
+    const { app, store } = seedWith([
+      {
+        id: "msg_seeded",
+        user_email: "testuser@example.com",
+        subject: "Seeded",
+        attachments: [{ filename: "contract.pdf", mime_type: "application/pdf", content: "fake-pdf-data" }],
+      },
+    ]);
+
+    const raw = buildRawMessage({
+      from: "Contracts <contracts@example.com>",
+      to: "testuser@example.com",
+      subject: "Raw",
+      body_text: "body",
+      attachments: [{ filename: "contract.pdf", mime_type: "application/pdf", content: "fake-pdf-data" }],
+    });
+    const importRes = await jsonRequest(app, "/gmail/v1/users/me/messages/import", {
+      method: "POST",
+      body: { raw, labelIds: ["INBOX"] },
+    });
+    const imported = (await importRes.json()) as { id: string };
+
+    // Attachment ids are random by design (as in real Gmail), so compare
+    // everything else — this is the assertion that keeps the two paths honest.
+    const shape = ({ filename, mime_type, disposition, transfer_encoding, data, size }: (typeof seeded)[number]) => ({
+      filename,
+      mime_type,
+      disposition,
+      transfer_encoding,
+      data,
+      size,
+    });
+    const seeded = storedAttachments(store, "msg_seeded");
+    const parsed = storedAttachments(store, imported.id);
+    // Guard against a vacuous pass — two empty arrays compare equal, which would
+    // make this test green while proving nothing.
+    expect(seeded).toHaveLength(1);
+    expect(parsed).toHaveLength(1);
+    expect(seeded.map(shape)).toEqual(parsed.map(shape));
+  });
+
+  it("refuses a message that declares both raw and attachments", () => {
+    expect(() =>
+      seedWith([
+        {
+          id: "msg_conflict",
+          user_email: "testuser@example.com",
+          raw: buildRawMessage({ from: "a@example.com", to: "testuser@example.com", subject: "s", body_text: "b" }),
+          attachments: [{ filename: "a.txt", content: "x" }],
+        },
+      ]),
+    ).toThrow(/declares both "raw" and "attachments"/);
+  });
+
+  it("refuses an attachment with both content and data, or with neither", () => {
+    expect(() =>
+      seedWith([
+        {
+          id: "msg_both",
+          user_email: "testuser@example.com",
+          attachments: [{ filename: "a.txt", content: "x", data: "eA" }],
+        },
+      ]),
+    ).toThrow(/declares both "content" and "data"/);
+
+    expect(() =>
+      seedWith([{ id: "msg_neither", user_email: "testuser@example.com", attachments: [{ filename: "a.txt" }] }]),
+    ).toThrow(/has no payload/);
   });
 });
