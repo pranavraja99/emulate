@@ -39,7 +39,7 @@ async function openIssue(app: Hono, title: string): Promise<number> {
     body: JSON.stringify({ title }),
   });
   expect(res.status).toBe(201);
-  return (await res.json()).number;
+  return ((await res.json()) as { number: number }).number;
 }
 
 describe("GET /repos/{owner}/{repo}/issues/comments", () => {
@@ -57,10 +57,11 @@ describe("GET /repos/{owner}/{repo}/issues/comments", () => {
     const first = await openIssue(app, "First");
     const second = await openIssue(app, "Second");
     for (const n of [first, second]) {
-      const posted = await app.request(
-        `${base}/repos/octocat/hello-world/issues/${n}/comments`,
-        { method: "POST", headers: json, body: JSON.stringify({ body: `comment on ${n}` }) },
-      );
+      const posted = await app.request(`${base}/repos/octocat/hello-world/issues/${n}/comments`, {
+        method: "POST",
+        headers: json,
+        body: JSON.stringify({ body: `comment on ${n}` }),
+      });
       expect(posted.status).toBe(201);
     }
 
@@ -69,7 +70,7 @@ describe("GET /repos/{owner}/{repo}/issues/comments", () => {
     });
     expect(res.status).toBe(200);
 
-    const body = await res.json();
+    const body = (await res.json()) as Array<{ body: string; issue_url: string }>;
     expect(Array.isArray(body)).toBe(true);
     expect(body).toHaveLength(2);
     // Each comment must still say which issue it belongs to, since that is the
@@ -88,7 +89,7 @@ describe("GET /repos/{owner}/{repo}/issues/comments", () => {
       headers: auth,
     });
     expect(res.status).toBe(200);
-    expect((await res.json()).number).toBe(n);
+    expect(((await res.json()) as { number: number }).number).toBe(n);
   });
 
   it("still resolves a single comment by id", async () => {
@@ -98,14 +99,11 @@ describe("GET /repos/{owner}/{repo}/issues/comments", () => {
       headers: json,
       body: JSON.stringify({ body: "hello" }),
     });
-    const id = (await posted.json()).id;
+    const id = ((await posted.json()) as { id: number }).id;
 
-    const res = await app.request(
-      `${base}/repos/octocat/hello-world/issues/comments/${id}`,
-      { headers: auth },
-    );
+    const res = await app.request(`${base}/repos/octocat/hello-world/issues/comments/${id}`, { headers: auth });
     expect(res.status).toBe(200);
-    expect((await res.json()).body).toBe("hello");
+    expect(((await res.json()) as { body: string }).body).toBe("hello");
   });
 
   it("still lists comments for one issue", async () => {
@@ -120,7 +118,7 @@ describe("GET /repos/{owner}/{repo}/issues/comments", () => {
       headers: auth,
     });
     expect(res.status).toBe(200);
-    const body = await res.json();
+    const body = (await res.json()) as Array<{ body: string; issue_url: string }>;
     expect(body).toHaveLength(1);
     expect(body[0].body).toBe("only on 2");
   });

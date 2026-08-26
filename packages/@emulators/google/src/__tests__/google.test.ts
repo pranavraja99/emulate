@@ -2055,12 +2055,12 @@ describe("Google plugin integration", () => {
     // hint's own bounds, so A1:D1 gave endRow 1, the header filled row 1, and the target became
     // startRow 2 with endRow 1 — which `valuesFitRange` rejects. The same server accepted that
     // exact range for `values:batchGet`, so it disagreed with itself as well as with Google.
-    const created = await (
+    const created = (await (
       await jsonRequest(app, "/v4/spreadsheets", {
         method: "POST",
         body: { properties: { title: "Bounded append" } },
       })
-    ).json();
+    ).json()) as { spreadsheetId: string };
 
     const header = await jsonRequest(
       app,
@@ -2078,7 +2078,7 @@ describe("Google plugin integration", () => {
 
     // It landed after the header rather than overwriting it.
     const read = await jsonRequest(app, `/v4/spreadsheets/${created.spreadsheetId}/values/Sheet1!A1:D5`);
-    const body = await read.json();
+    const body = (await read.json()) as { values: string[][] };
     expect(body.values[0][0]).toBe("Vendor");
     expect(body.values[1]).toEqual(["Acme", "2026-06", "100", "yes"]);
 
